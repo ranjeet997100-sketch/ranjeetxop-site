@@ -24,6 +24,66 @@ export function maskEmail(email: string): string {
   return `${local[0]}${"*".repeat(starsCount)}${local[local.length - 1]}@${domain}`;
 }
 
+const GENERIC_HR_LOCAL_PARTS = new Set([
+  "hr",
+  "hrs",
+  "hiring",
+  "career",
+  "careers",
+  "jobs",
+  "job",
+  "recruit",
+  "recruiter",
+  "recruiting",
+  "recruitment",
+  "talent",
+  "ta",
+  "people",
+  "info",
+  "contact",
+  "hello",
+  "admin",
+  "support",
+  "team",
+  "office",
+  "campus",
+  "intern",
+  "internships",
+  "apply",
+  "resume",
+  "resumes",
+  "cv",
+  "india",
+  "mail",
+  "noreply",
+]);
+
+/**
+ * Extracts a polite first name from a personal HR email (e.g. "neha.dalvi@5paisa.com" -> "Neha"),
+ * or falls back cleanly to "Hiring Team" for generic/team inboxes.
+ */
+export function extractHrFirstName(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  if (!trimmed || !trimmed.includes("@")) return "Hiring Team";
+
+  const local = trimmed.slice(0, trimmed.indexOf("@"));
+  // Ignore masked emails if passed accidentally
+  if (local.includes("*")) return "Hiring Team";
+
+  const firstToken = local.split(/[._+-]+/)[0] ?? "";
+  if (
+    firstToken.length < 3 ||
+    firstToken.length > 20 ||
+    !/^[a-z]+$/.test(firstToken) ||
+    GENERIC_HR_LOCAL_PARTS.has(firstToken) ||
+    GENERIC_HR_LOCAL_PARTS.has(local.replace(/[._+-]+/g, ""))
+  ) {
+    return "Hiring Team";
+  }
+
+  return firstToken.charAt(0).toUpperCase() + firstToken.slice(1);
+}
+
 function normalizeSlugPart(value: string): string {
   return value
     .trim()
@@ -33,10 +93,9 @@ function normalizeSlugPart(value: string): string {
 }
 
 /**
- * Formats a standardized, lowercase, underscore-separated tailored resume filename:
+ * Formats a standardized, lowercase, underscore-separated resume filename:
  * `${first}_${last}_${company}_resume.${ext}`
- * Example: ("Ranjeet", "Sharma", "Airtel Payments Bank", "pdf")
- *   -> "ranjeet_sharma_airtel_payments_bank_resume.pdf"
+ * Example: ("Ranjeet", "Sharma", "5paisa", "pdf") -> "ranjeet_sharma_5paisa_resume.pdf"
  */
 export function formatResumeFilename(
   firstName: string,

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiAuth } from "@/lib/auth";
 import {
+  buildDeterministicOutreachEmail,
   extractJsonFromModelText,
   GEMINI_MODEL,
   getGeminiClient,
+  sanitizePlainTextEmailBody,
 } from "@/lib/gemini";
 import { EmailTone, GeneratedEmailResult } from "@/lib/types";
 
@@ -11,14 +13,17 @@ export const runtime = "nodejs";
 
 interface GenerateEmailRequest {
   companyName?: string;
-  hrEmail?: string;
+  hrFirstName?: string;
   corporateOfficeLocation?: string;
   role?: string;
   category?: string;
   tone?: EmailTone;
   tailoredNotes?: string;
   resumeSummary?: string;
+  resumeText?: string;
   senderName?: string;
+  defaultRole?: string;
+  skills?: string[];
 }
 
 const EMAIL_RESPONSE_SCHEMA = {
@@ -27,12 +32,12 @@ const EMAIL_RESPONSE_SCHEMA = {
     subject: {
       type: "string",
       description:
-        "Clear, high-converting, professional email subject line (under 75 characters).",
+        "Clear, concise, professional email subject line under 75 characters (no markdown).",
     },
     body: {
       type: "string",
       description:
-        "Plain-text email body with clean line breaks, greeting, concise value proposition, call to action, and sign-off. No markdown syntax or asterisks.",
+        "Plain-text email body strictly following the exact required outreach template with zero Markdown bolding, zero bullet symbols (* or -), and zero Do's/Don'ts commentary.",
     },
   },
   required: ["subject", "body"],
@@ -45,7 +50,7 @@ export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as GenerateEmailRequest;
     const companyName = body.companyName?.trim() ?? "";
-    const hrEmail = body.hrEmail?.trim() ?? "";
+    const hrFirstName = body.hrFirstName?.trim() || "Hiring Team";
     const location = body.corporateOfficeLocation?.trim() ?? "";
     const role = body.role?.trim() ?? "";
     const category = body.category?.trim() ?? "";
@@ -55,66 +60,119 @@ export async function POST(req: NextRequest) {
         : "Formal";
     const tailoredNotes = body.tailoredNotes?.trim() ?? "";
     const resumeSummary = body.resumeSummary?.trim() ?? "";
+    const resumeText = body.resumeText?.trim() ?? "";
     const senderName = body.senderName?.trim() ?? "";
+    const defaultRole = body.defaultRole?.trim() ?? "";
+    const skills = Array.isArray(body.skills) ? body.skills : [];
 
-    if (!companyName && !hrEmail) {
+    if (!companyName) {
       return NextResponse.json(
-        { error: "Please select or enter a contact company or HR email." },
+        { error: "Please select or enter a target Company Name." },
         { status: 400 }
       );
     }
 
-    const ai = getGeminiClient();
+    const fallbackResult = buildDeterministicOutreachEmail({
+      hrFirstName,
+      companyName,
+      role,
+      category,
+      tone,
+      senderName,
+      defaultRole,
+      resumeSummary: resumeSummary || tailoredNotes,
+      skills,
+    });
 
-    const toneGuidance =
-      tone === "Concise"
-        ? "Keep the body crisp and scannable (90-130 words max), direct to the point, respectful of an HR recruiter's time."
-        : tone === "Follow-up"
-          ? "Write a polite, brief follow-up email referencing an earlier application/outreach, reiterating fit without sounding pushy (80-120 words)."
-          : "Write a polished, formal corporate HR outreach email (120-170 words) with clear structure and respectful tone.";
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      return NextResponse.json({ result: fallbackResult });
+    }
+
+    const targetRoleLabel =
+      role || defaultRole || (category ? `${category} role` : "relevant open roles");
+
+    const toneNote =
+      tone === "Follow-up"
+        ? "Keep the exact structure below, adjusting line 4 gently to politely follow up on your candidacy for the role."
+        : tone === "Concise"
+          ? "Keep the middle paragraph extra tight (2-3 crisp sentences)."
+          : "Keep the middle paragraph polished, direct, and concise (3-4 sentences).";
 
     const prompt = [
-      `Company Name: ${companyName || "Target Company"}`,
-      `HR Email: ${hrEmail || "Not specified"}`,
-      `Corporate Office Location: ${location || "Not specified"}`,
-      `Target Role: ${role || "Relevant Open Roles"}`,
-      `Category / Domain: ${category || "Not specified"}`,
-      `Desired Tone: ${tone} (${toneGuidance})`,
-      senderName ? `Sender Sign-off Name: ${senderName}` : "",
+      `HR Greeting Name: ${hrFirstName}`,
+      `Company Name: ${companyName}`,
+      `Target Role: ${targetRoleLabel}`,
+      category ? `Domain / Category: ${category}` : "",
+      location ? `Office Location: ${location}` : "",
+      `Candidate Full Name: ${senderName || "Extract exact full name from resume"}`,
+      defaultRole ? `Candidate Default Headline: ${defaultRole}` : "",
+      skills.length > 0 ? `Candidate Skills: ${skills.join(", ")}` : "",
+      `Tone Preference: ${tone} (${toneNote})`,
       "",
       tailoredNotes
-        ? `=== TAILORED RESUME HIGHLIGHTS ===\n${tailoredNotes.slice(0, 6000)}`
+        ? `=== ADDITIONAL NOTES ===\n${tailoredNotes.slice(0, 3000)}`
         : "",
-      resumeSummary
-        ? `=== BASE RESUME CONTEXT ===\n${resumeSummary.slice(0, 6000)}`
-        : "",
+      resumeText
+        ? `=== CANDIDATE UPLOADED RESUME (USE ONLY FACTS FROM HERE) ===\n${resumeText.slice(
+            0,
+            16000
+          )}`
+        : resumeSummary
+          ? `=== CANDIDATE RESUME SUMMARY ===\n${resumeSummary.slice(0, 4000)}`
+          : "",
     ]
       .filter(Boolean)
       .join("\n");
 
-    const interaction = await ai.interactions.create({
-      model: GEMINI_MODEL,
-      store: false,
-      system_instruction: [
-        "You are an expert job-search outreach copywriter drafting direct emails to HR and Talent Acquisition teams.",
-        "Use ONLY factual background provided in the tailored highlights or resume context; NEVER invent degrees, certifications, companies, or metrics.",
-        "If no specific resume details are provided, write a clean, credible outreach template referencing the target role/domain and noting that the tailored resume is attached.",
-        "Output plain text only inside the JSON body field (no markdown bolding, no bullet asterisks; use short paragraphs or simple dashes if needed).",
-        "Mention that the updated resume is attached for review.",
-      ].join(" "),
-      input: prompt,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: EMAIL_RESPONSE_SCHEMA,
-      },
-    });
+    const systemInstruction = [
+      "You draft polite, direct, concise plain-text HR outreach emails.",
+      "STRICT TEMPLATE RULE: The `body` MUST follow this exact line-by-line structure:",
+      "",
+      `Hello ${hrFirstName},`,
+      "Hope you are doing well.",
+      "I am a {student/professional headline extracted strictly from the resume, e.g., PGDM in FinTech student at Delhi School of Business}.",
+      `I wish to propose my candidacy for ${targetRoleLabel} at ${companyName}.`,
+      "{2-4 concise sentences grounded strictly in the uploaded resume covering: passion/value for improving systems and applying learnings to real-world finance/FinTech applications, key internships/experience with real company names from the resume, real certifications from the resume (such as FMVA®, NISM Series XV, FTIP® if present), and notable achievements — ZERO fabrication.}",
+      `Here’s my resume. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${companyName}.`,
+      "Hoping to hear from you soon.",
+      "Warm Regards,",
+      "{Candidate Full Name}",
+      "",
+      "CRITICAL FORMATTING RULES:",
+      "- Plain text ONLY. NO Markdown bolding (**), NO italics, NO bullet symbols (* or - or •).",
+      "- NEVER include any 'Do's / Don'ts' tips, notes, or meta commentary.",
+      "- NEVER fabricate degrees, institutions, companies, certifications, or metrics that are not present in the uploaded resume.",
+      "- Return valid JSON matching the schema.",
+    ].join("\n");
 
-    const parsed = extractJsonFromModelText<GeneratedEmailResult>(
-      interaction.output_text
-    );
+    try {
+      const ai = getGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: GEMINI_MODEL,
+        store: false,
+        system_instruction: systemInstruction,
+        input: prompt,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: EMAIL_RESPONSE_SCHEMA,
+        },
+      });
 
-    return NextResponse.json({ result: parsed });
+      const parsed = extractJsonFromModelText<GeneratedEmailResult>(
+        interaction.output_text
+      );
+
+      return NextResponse.json({
+        result: {
+          subject: (parsed.subject || fallbackResult.subject).trim(),
+          body: sanitizePlainTextEmailBody(parsed.body || fallbackResult.body),
+        },
+      });
+    } catch {
+      // Seamless deterministic fallback in the exact requested format
+      return NextResponse.json({ result: fallbackResult });
+    }
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Failed to generate outreach email.";

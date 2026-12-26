@@ -80,13 +80,13 @@ export interface SavedTailoredResumeMeta {
   contactId: string;
   companyName: string;
   fileName: string;
-  format: "pdf" | "docx";
+  format: BaseResumeFormat;
   mimeType: string;
   role: string;
   category: string;
   generatedAt: string;
   sizeBytes: number;
-  result: TailoredResumeResult;
+  result?: TailoredResumeResult;
 }
 
 export interface GeneratedEmailResult {

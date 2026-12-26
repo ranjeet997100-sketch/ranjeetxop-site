@@ -219,13 +219,8 @@ export default function OutreachWorkspace() {
         r.companyName.trim().toLowerCase() ===
           contact.companyName.trim().toLowerCase()
     );
-    if (saved) {
-      setTailoredNotes(
-        [
-          saved.result.outreachHighlights,
-          `Aligned skills: ${saved.result.safeSkillsAdded.join(", ")}`,
-        ].join("\n")
-      );
+    if (saved?.result?.outreachHighlights) {
+      setTailoredNotes(saved.result.outreachHighlights);
     }
     setActiveTab("compose");
   }
@@ -245,15 +240,9 @@ export default function OutreachWorkspace() {
     if (matchedContact) {
       setSelectedContactId(matchedContact.id);
     }
-    setTailoredNotes(
-      [
-        resume.result.outreachHighlights,
-        `Safe aligned skills: ${resume.result.safeSkillsAdded.join(", ")}`,
-        resume.result.skillsRationale,
-      ]
-        .filter(Boolean)
-        .join("\n")
-    );
+    if (resume.result?.outreachHighlights) {
+      setTailoredNotes(resume.result.outreachHighlights);
+    }
     setActiveTab("compose");
   }
 
@@ -336,7 +325,7 @@ export default function OutreachWorkspace() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Resume Tailor ({tailoredResumes.length})
+              Prepare Resume ({tailoredResumes.length})
             </button>
             <button
               type="button"
@@ -430,7 +419,7 @@ export default function OutreachWorkspace() {
                     onClick={() => handleTailorForContact(selectedContact)}
                     className="text-[11px] font-semibold text-indigo-700 hover:underline"
                   >
-                    Auto-Tailor Resume →
+                    Prepare &amp; Rename Resume →
                   </button>
                 )}
                 {activeTab !== "compose" && (

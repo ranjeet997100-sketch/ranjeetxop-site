@@ -133,10 +133,12 @@ export async function POST(req: NextRequest) {
         lowerName.endsWith(".docx") ||
         attachmentField.type ===
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      const isTxt =
+        lowerName.endsWith(".txt") || attachmentField.type === "text/plain";
 
-      if (!isPdf && !isDocx) {
+      if (!isPdf && !isDocx && !isTxt) {
         return NextResponse.json(
-          { error: "Only .pdf or .docx resume attachments are supported." },
+          { error: "Only .pdf, .docx, or .txt resume attachments are supported." },
           { status: 400 }
         );
       }
@@ -146,7 +148,9 @@ export async function POST(req: NextRequest) {
         content: Buffer.from(await attachmentField.arrayBuffer()),
         contentType: isPdf
           ? "application/pdf"
-          : "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          : isDocx
+            ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            : "text/plain",
       };
     }
 

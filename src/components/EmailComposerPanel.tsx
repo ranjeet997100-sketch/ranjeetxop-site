@@ -19,7 +19,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { maskEmail } from "@/lib/format";
+import { extractHrFirstName, maskEmail } from "@/lib/format";
 import { loadTailoredResumeBytes } from "@/lib/resumeStore";
 import {
   ContactStatus,
@@ -190,14 +190,9 @@ export default function EmailComposerPanel({
 
     const effectiveNotes =
       tailoredNotes.trim() ||
-      (matchingTailoredResume
-        ? [
-            matchingTailoredResume.result.outreachHighlights,
-            `Safe aligned skills: ${matchingTailoredResume.result.safeSkillsAdded.join(
-              ", "
-            )}`,
-          ].join("\n")
-        : userProfile?.summary || "");
+      matchingTailoredResume?.result?.outreachHighlights ||
+      userProfile?.summary ||
+      "";
 
     try {
       const res = await fetch("/api/generate-email", {
@@ -205,13 +200,16 @@ export default function EmailComposerPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           companyName,
-          hrEmail: maskEmail(effectiveRecipientEmail),
+          hrFirstName: extractHrFirstName(effectiveRecipientEmail),
           corporateOfficeLocation: location,
           role: role || userProfile?.defaultRole || "",
           category,
           tone,
           tailoredNotes: effectiveNotes,
-          resumeSummary: baseResumeText.slice(0, 4000),
+          resumeSummary: userProfile?.summary || "",
+          resumeText: baseResumeText,
+          defaultRole: userProfile?.defaultRole || "",
+          skills: userProfile?.skills ?? [],
           senderName:
             senderName || userProfile?.fullName || session?.user?.name || "",
         }),
@@ -240,8 +238,12 @@ export default function EmailComposerPanel({
     if (!file) return;
 
     const lower = file.name.toLowerCase();
-    if (!lower.endsWith(".pdf") && !lower.endsWith(".docx")) {
-      setError("Please attach a .pdf or .docx resume file.");
+    if (
+      !lower.endsWith(".pdf") &&
+      !lower.endsWith(".docx") &&
+      !lower.endsWith(".txt")
+    ) {
+      setError("Please attach a .pdf, .docx, or .txt resume file.");
       e.target.value = "";
       return;
     }
@@ -760,12 +762,12 @@ export default function EmailComposerPanel({
                     <Paperclip className="h-4 w-4 text-slate-500" />
                     <div>
                       <p className="text-xs font-semibold text-slate-900">
-                        Resume Attachment (.pdf or .docx)
+                        Resume Attachment (.pdf, .docx, or .txt)
                       </p>
                       <p className="text-[11px] text-slate-500">
                         {matchingTailoredResume
-                          ? `Matching tailored resume found for ${companyName}`
-                          : "Auto-attaches when a tailored resume is saved for this company, or upload manually"}
+                          ? `Matching renamed original resume ready for ${companyName}`
+                          : "Auto-attaches when a renamed resume is prepared for this company, or upload manually"}
                       </p>
                     </div>
                   </div>
@@ -774,7 +776,7 @@ export default function EmailComposerPanel({
                     <input
                       ref={attachmentInputRef}
                       type="file"
-                      accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
                       onChange={handleManualAttachment}
                       className="hidden"
                     />

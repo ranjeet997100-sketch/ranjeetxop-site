@@ -365,14 +365,14 @@ export default function ContactManagerPanel({
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Tailored Resumes</span>
+            <span>Prepared Resumes</span>
             <FileCheck2 className="h-3.5 w-3.5 text-indigo-500" />
           </div>
           <p className="mt-1.5 font-mono text-2xl font-bold text-indigo-700 tabular-nums">
             {tailoredResumes.length}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500">
-            Saved locally &amp; auto-attached
+            Untouched copies auto-attached
           </p>
         </div>
 
@@ -505,8 +505,7 @@ export default function ContactManagerPanel({
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs">
             <span className="font-semibold text-indigo-950">
               {checkedContactIds.length} contact
-              {checkedContactIds.length === 1 ? "" : "s"} selected for batch
-              resume tailoring
+              {checkedContactIds.length === 1 ? "" : "s"} selected
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -515,7 +514,7 @@ export default function ContactManagerPanel({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                Auto-Tailor Resumes ({checkedContactIds.length})
+                Prepare &amp; Rename Resumes ({checkedContactIds.length})
               </button>
               <button
                 type="button"
@@ -952,7 +951,7 @@ export default function ContactManagerPanel({
                           <button
                             type="button"
                             onClick={() => onTailorForContact(contact)}
-                            title="Tailor Resume for this company"
+                            title="Prepare & Rename Resume for this company"
                             className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
                           >
                             <Sparkles className="h-3.5 w-3.5" />
