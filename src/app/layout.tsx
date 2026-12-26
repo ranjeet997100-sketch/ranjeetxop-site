@@ -16,26 +16,12 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://ranjeetxop.in"),
-  title: "Ranjeet Sharma | FinTech, Equity Research & DCF Valuation Lab",
+  title: "HR Outreach Workspace",
   description:
-    "Portfolio of Ranjeet Sharma (PGDM in FinTech, FMVA®, NISM Series XV Research Analyst). Explore experience, certifications, and an interactive client-side DCF Valuation Lab.",
-  keywords: [
-    "Ranjeet Sharma",
-    "ranjeetxop.in",
-    "PGDM FinTech",
-    "FMVA",
-    "NISM Series XV",
-    "Equity Research",
-    "DCF Valuation",
-    "Financial Modeling",
-  ],
-  openGraph: {
-    title: "Ranjeet Sharma | FinTech, Equity Research & DCF Valuation Lab",
-    description:
-      "PGDM in FinTech, FMVA®, and NISM Series XV Research Analyst. Interactive DCF Valuation Lab & FinTech Portfolio.",
-    url: "https://ranjeetxop.in",
-    siteName: "ranjeetxop.in",
-    type: "website",
+    "Private HR outreach tracker, AI resume tailoring, and email workspace.",
+  robots: {
+    index: false,
+    follow: false,
   },
 };
 
@@ -46,7 +32,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable}`}>
-      <body className="font-sans antialiased bg-slate-50 text-slate-900 selection:bg-emerald-200 selection:text-slate-950">
+      <body className="font-sans antialiased bg-slate-50 text-slate-900 selection:bg-indigo-200 selection:text-slate-950">
         {children}
       </body>
     </html>

@@ -1,23 +1,16 @@
-import Navbar from "@/components/Navbar";
-import Hero from "@/components/Hero";
-import ExperienceSection from "@/components/ExperienceSection";
-import CertificationsSection from "@/components/CertificationsSection";
-import DcfValuationLab from "@/components/DcfValuationLab";
-import ContactSection from "@/components/ContactSection";
-import Footer from "@/components/Footer";
+import { isAuthenticated, isPinConfigured } from "@/lib/auth";
+import PinGate from "@/components/PinGate";
+import OutreachWorkspace from "@/components/OutreachWorkspace";
 
-export default function HomePage() {
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <Navbar />
-      <main>
-        <Hero />
-        <ExperienceSection />
-        <CertificationsSection />
-        <DcfValuationLab />
-        <ContactSection />
-      </main>
-      <Footer />
-    </div>
-  );
+export const dynamic = "force-dynamic";
+
+export default async function HomePage() {
+  const configured = isPinConfigured();
+  const authenticated = configured ? await isAuthenticated() : false;
+
+  if (!authenticated) {
+    return <PinGate pinConfigured={configured} />;
+  }
+
+  return <OutreachWorkspace />;
 }
