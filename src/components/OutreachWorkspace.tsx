@@ -18,8 +18,11 @@ import EmailComposerPanel from "@/components/EmailComposerPanel";
 import { fetchPreloadedContacts } from "@/lib/excel";
 import { maskEmail } from "@/lib/format";
 import {
+  getUserNamespace,
+  getUserStorageKey,
   loadAllTailoredResumesMeta,
   loadBaseResume,
+  loadUserProfile,
 } from "@/lib/resumeStore";
 import {
   ContactStatus,
@@ -28,17 +31,21 @@ import {
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
   SUPPORT_EMAIL,
+  UserResumeProfile,
 } from "@/lib/types";
 
 type ActiveTab = "contacts" | "tailor" | "compose";
 
-const STORAGE_CONTACTS_KEY = "hr_outreach_contacts_v2";
-const STORAGE_SUMMARY_KEY = "hr_outreach_summary_v2";
-
 export default function OutreachWorkspace() {
-  const { data: session } = useSession();
+  const { data: session, status: sessionStatus } = useSession();
   const [activeTab, setActiveTab] = useState<ActiveTab>("contacts");
-  const [hydrated, setHydrated] = useState(false);
+  const [hydratedKey, setHydratedKey] = useState<string | null>(null);
+
+  const activeGmailEmail = session?.user?.email?.trim().toLowerCase() || null;
+  const userKey = useMemo(
+    () => getUserNamespace(activeGmailEmail),
+    [activeGmailEmail]
+  );
 
   const [contacts, setContacts] = useState<HrContact[]>([]);
   const [importedSummary, setImportedSummary] =
@@ -52,7 +59,10 @@ export default function OutreachWorkspace() {
   const [checkedContactIds, setCheckedContactIds] = useState<string[]>([]);
   const [filteredContacts, setFilteredContacts] = useState<HrContact[]>([]);
 
-  // Base resume & saved company-specific tailored resumes (IndexedDB)
+  // Per-Gmail saved profile, base resume & company-specific tailored resumes (IndexedDB)
+  const [userProfile, setUserProfile] = useState<UserResumeProfile | null>(
+    null
+  );
   const [baseResumeMeta, setBaseResumeMeta] =
     useState<StoredBaseResumeMeta | null>(null);
   const [baseResumeBytes, setBaseResumeBytes] = useState<Uint8Array | null>(
@@ -91,14 +101,26 @@ export default function OutreachWorkspace() {
     }
   }, []);
 
-  // Initial client hydration: load saved state or auto-fetch pre-loaded Excel dataset
+  // Re-hydrate isolated per-Gmail user state whenever the signed-in Gmail changes
   useEffect(() => {
+    if (sessionStatus === "loading") return;
     let cancelled = false;
 
-    async function hydrateWorkspace() {
+    async function hydrateForUser() {
+      setHydratedKey(null);
+      setUserProfile(null);
+      setBaseResumeMeta(null);
+      setBaseResumeBytes(null);
+      setTailoredResumes([]);
+      setTailoredNotes("");
+      setCheckedContactIds([]);
+
+      const contactsKey = getUserStorageKey(userKey, "contacts");
+      const summaryKey = getUserStorageKey(userKey, "summary");
+
       let loadedContactsFromLocal = false;
       try {
-        const savedContacts = localStorage.getItem(STORAGE_CONTACTS_KEY);
+        const savedContacts = localStorage.getItem(contactsKey);
         if (savedContacts) {
           const parsed = JSON.parse(savedContacts) as HrContact[];
           if (Array.isArray(parsed) && parsed.length > 0) {
@@ -107,11 +129,13 @@ export default function OutreachWorkspace() {
             loadedContactsFromLocal = true;
           }
         }
-        const savedSummary = localStorage.getItem(STORAGE_SUMMARY_KEY);
+        const savedSummary = localStorage.getItem(summaryKey);
         if (savedSummary) {
           setImportedSummary(
             JSON.parse(savedSummary) as ImportedSummaryMetrics | null
           );
+        } else {
+          setImportedSummary(null);
         }
       } catch {
         // ignore
@@ -123,45 +147,51 @@ export default function OutreachWorkspace() {
         setLoadingDefaultData(false);
       }
 
-      const [base, savedTailored] = await Promise.all([
-        loadBaseResume(),
-        loadAllTailoredResumesMeta(),
+      const [profile, base, savedTailored] = await Promise.all([
+        loadUserProfile(userKey),
+        loadBaseResume(userKey),
+        loadAllTailoredResumesMeta(userKey),
       ]);
+
       if (!cancelled) {
+        setUserProfile(profile);
         setBaseResumeMeta(base.meta);
         setBaseResumeBytes(base.bytes);
         setTailoredResumes(savedTailored);
-        setHydrated(true);
+        setHydratedKey(userKey);
       }
     }
 
-    hydrateWorkspace();
+    hydrateForUser();
     return () => {
       cancelled = true;
     };
-  }, [loadPreloadedDataset]);
+  }, [userKey, sessionStatus, loadPreloadedDataset]);
 
-  // Persist contact updates locally
+  // Persist user-scoped contact updates locally
   useEffect(() => {
-    if (!hydrated || contacts.length === 0) return;
+    if (hydratedKey !== userKey || contacts.length === 0) return;
     try {
-      localStorage.setItem(STORAGE_CONTACTS_KEY, JSON.stringify(contacts));
+      localStorage.setItem(
+        getUserStorageKey(userKey, "contacts"),
+        JSON.stringify(contacts)
+      );
     } catch {
       // ignore quota errors
     }
-  }, [contacts, hydrated]);
+  }, [contacts, hydratedKey, userKey]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (hydratedKey !== userKey) return;
     try {
       localStorage.setItem(
-        STORAGE_SUMMARY_KEY,
+        getUserStorageKey(userKey, "summary"),
         JSON.stringify(importedSummary)
       );
     } catch {
       // ignore
     }
-  }, [importedSummary, hydrated]);
+  }, [importedSummary, hydratedKey, userKey]);
 
   const selectedContact = useMemo(
     () => contacts.find((c) => c.id === selectedContactId) ?? null,
@@ -193,7 +223,7 @@ export default function OutreachWorkspace() {
       setTailoredNotes(
         [
           saved.result.outreachHighlights,
-          `Aligned skills: ${saved.result.safeSkillsToAdd.join(", ")}`,
+          `Aligned skills: ${saved.result.safeSkillsAdded.join(", ")}`,
         ].join("\n")
       );
     }
@@ -218,9 +248,11 @@ export default function OutreachWorkspace() {
     setTailoredNotes(
       [
         resume.result.outreachHighlights,
-        `Headline alignment: ${resume.result.suggestedHeadline}`,
-        `Safe aligned skills: ${resume.result.safeSkillsToAdd.join(", ")}`,
-      ].join("\n")
+        `Safe aligned skills: ${resume.result.safeSkillsAdded.join(", ")}`,
+        resume.result.skillsRationale,
+      ]
+        .filter(Boolean)
+        .join("\n")
     );
     setActiveTab("compose");
   }
@@ -441,6 +473,10 @@ export default function OutreachWorkspace() {
 
         {activeTab === "tailor" && (
           <ResumeTailorPanel
+            userKey={userKey}
+            activeGmailEmail={activeGmailEmail}
+            userProfile={userProfile}
+            onUserProfileUpdated={setUserProfile}
             baseResumeMeta={baseResumeMeta}
             baseResumeBytes={baseResumeBytes}
             onBaseResumeUpdated={(meta, bytes) => {
@@ -464,6 +500,7 @@ export default function OutreachWorkspace() {
             onSelectContactId={setSelectedContactId}
             tailoredNotes={tailoredNotes}
             setTailoredNotes={setTailoredNotes}
+            userProfile={userProfile}
             baseResumeText={baseResumeMeta?.text ?? ""}
             tailoredResumes={tailoredResumes}
             onUpdateContactStatus={handleUpdateContactStatus}

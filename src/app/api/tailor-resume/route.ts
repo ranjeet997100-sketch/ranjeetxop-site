@@ -15,89 +15,45 @@ interface TailorResumeRequest {
   role?: string;
   category?: string;
   corporateOfficeLocation?: string;
+  existingSkills?: string[];
 }
 
-const TAILOR_RESPONSE_SCHEMA = {
+const SKILLS_ONLY_SCHEMA = {
   type: "object",
   properties: {
     domainFocus: {
       type: "string",
       description:
-        "Short label identifying the inferred domain/function of the target company (e.g., FinTech Operations & KYC, Equity Research & Valuation, Banking Operations & Documentation).",
+        "Short label identifying the target company's industry/domain (e.g., FinTech Payments & KYC, Equity Research & Advisory, Banking Operations & Documentation).",
     },
-    suggestedHeadline: {
+    updatedSkillsSection: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "The complete, clean, ordered list of skills for the Skills section ONLY — preserving the candidate's real existing skills and adding 4 to 7 safe, transferable skills relevant to the target company's domain.",
+    },
+    safeSkillsAdded: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "The 4 to 7 specific safe, transferable skills added or surfaced for this target company (e.g., KYC Documentation, Reconciliation, Financial Modeling, Excel Reporting, FinTech Operations, Client Onboarding).",
+    },
+    skillsRationale: {
       type: "string",
       description:
-        "A concise, ATS-friendly 1-2 line headline or summary alignment grounded strictly in the candidate's actual resume.",
-    },
-    safeSkillsToAdd: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "4 to 8 safe, transferable, ATS-relevant skills aligned to this company's domain (e.g., KYC Documentation, Reconciliation, Financial Modeling, Excel Reporting, FinTech Operations) that fit naturally with the candidate's existing background without fabricating specialized certifications or work history.",
-    },
-    targetedSkills: {
-      type: "array",
-      items: { type: "string" },
-      description:
-        "Skills already present or directly supported by the resume, reordered and prioritized for this target company.",
-    },
-    rewrittenBullets: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          originalFocus: {
-            type: "string",
-            description:
-              "Short label of the original resume section or bullet being subtly highlighted.",
-          },
-          tailoredBullet: {
-            type: "string",
-            description:
-              "Truthful, ATS-aligned bullet phrasing preserving all original employers, dates, degrees, and facts with zero fabricated metrics.",
-          },
-          jdAlignment: {
-            type: "string",
-            description:
-              "Brief note explaining why this phrasing resonates with the target company's domain.",
-          },
-        },
-        required: ["originalFocus", "tailoredBullet", "jdAlignment"],
-      },
-    },
-    keywordGapChecklist: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          keyword: { type: "string" },
-          status: {
-            type: "string",
-            enum: ["present", "partial", "missing"],
-          },
-          action: {
-            type: "string",
-            description:
-              "Truthful note on how this keyword connects to the resume without fabricating experience.",
-          },
-        },
-        required: ["keyword", "status", "action"],
-      },
+        "1-2 sentence explanation of why these transferable skills align with the target company's domain without fabricating experience.",
     },
     outreachHighlights: {
       type: "string",
       description:
-        "2-3 concise, factual talking points derived strictly from the resume connecting the candidate to this company and role, ready to feed directly into the HR email generator.",
+        "2-3 concise, factual sentences derived strictly from the candidate's actual resume connecting their skills to this company, ready to use in the HR Email Generator.",
     },
   },
   required: [
     "domainFocus",
-    "suggestedHeadline",
-    "safeSkillsToAdd",
-    "targetedSkills",
-    "rewrittenBullets",
-    "keywordGapChecklist",
+    "updatedSkillsSection",
+    "safeSkillsAdded",
+    "skillsRationale",
     "outreachHighlights",
   ],
 };
@@ -113,10 +69,13 @@ export async function POST(req: NextRequest) {
     const role = body.role?.trim() ?? "";
     const category = body.category?.trim() ?? "";
     const location = body.corporateOfficeLocation?.trim() ?? "";
+    const existingSkills = Array.isArray(body.existingSkills)
+      ? body.existingSkills
+      : [];
 
     if (!resumeText) {
       return NextResponse.json(
-        { error: "Please upload or paste your base resume first." },
+        { error: "Please upload your base resume first." },
         { status: 400 }
       );
     }
@@ -132,11 +91,14 @@ export async function POST(req: NextRequest) {
 
     const prompt = [
       `Target Company: ${companyName}`,
-      `Target Role: ${role || "Infer best-fit entry/analyst role based on resume + company domain"}`,
+      `Target Role: ${role || "General domain-aligned analyst / operations role"}`,
       `Company Category / Sector: ${category || "Infer from company name"}`,
       location ? `Corporate Office Location: ${location}` : "",
+      existingSkills.length > 0
+        ? `Candidate Current Skills: ${existingSkills.join(", ")}`
+        : "",
       "",
-      "=== CANDIDATE BASE RESUME ===",
+      "=== CANDIDATE BASE RESUME (READ-ONLY CONTEXT) ===",
       resumeText.slice(0, 24000),
     ]
       .filter(Boolean)
@@ -146,17 +108,18 @@ export async function POST(req: NextRequest) {
       model: GEMINI_MODEL,
       store: false,
       system_instruction: [
-        "You are an expert ATS resume specialist performing conservative, format-preserving resume tailoring.",
-        "STRICT NON-FABRICATION RULE: ONLY add or highlight safe, transferable skills relevant to the target company's domain/category (such as KYC, documentation, reconciliation, Excel, FinTech ops, equity research, client onboarding, financial analysis, regulatory compliance, MIS reporting) when they align with the candidate's real background.",
-        "NEVER fabricate employers, job titles, internships, dates, degrees, certifications, or numerical metrics. NEVER alter the candidate's original resume structure or chronology.",
-        "Keep rewrittenBullets to 3-4 concise, factual refinements and safeSkillsToAdd to 4-8 crisp comma-ready skill phrases.",
-        "Return clean JSON matching the requested schema.",
+        "You are an ATS resume specialist performing STRICT SKILLS-ONLY tailoring.",
+        "CRITICAL RULES:",
+        "1. ONLY suggest updates/additions for the Skills section based on the target company's industry/category (e.g., KYC, reconciliation, financial modeling, FinTech ops, documentation, Excel, MIS reporting, equity research, compliance support).",
+        "2. Preserve all of the candidate's existing real skills and keep the combined updatedSkillsSection clean, concise, and de-duplicated (typically 10-18 crisp comma-ready skill phrases).",
+        "3. DO NOT rewrite work history, DO NOT change job titles, DO NOT modify education/dates/degrees, and DO NOT fabricate achievements, certifications, or specialized engineering stacks not supported by the resume.",
+        "Return strict JSON matching the requested schema.",
       ].join(" "),
       input: prompt,
       response_format: {
         type: "text",
         mime_type: "application/json",
-        schema: TAILOR_RESPONSE_SCHEMA,
+        schema: SKILLS_ONLY_SCHEMA,
       },
     });
 
@@ -167,7 +130,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ result: parsed });
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : "Failed to generate resume tailoring.";
+      err instanceof Error ? err.message : "Failed to generate skills tailoring.";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

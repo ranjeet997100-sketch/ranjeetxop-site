@@ -1,18 +1,7 @@
 import JSZip from "jszip";
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { formatResumeFilename } from "@/lib/format";
 import { BaseResumeFormat, TailoredResumeResult } from "@/lib/types";
-
-export function buildCompanyResumeFilename(
-  companyName: string,
-  format: "pdf" | "docx"
-): string {
-  const safeBase = companyName
-    .trim()
-    .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 48);
-  return `${safeBase || "Company"}_Resume.${format}`;
-}
 
 function escapeXml(str: string): string {
   return str
@@ -37,13 +26,13 @@ function sanitizeForPdfWinAnsi(text: string): string {
 
 function filterNewSafeSkills(
   resumeText: string,
-  safeSkillsToAdd: string[]
+  safeSkillsAdded: string[]
 ): string[] {
   const lowerResume = resumeText.toLowerCase();
   const seen = new Set<string>();
   const fresh: string[] = [];
 
-  for (const skill of safeSkillsToAdd) {
+  for (const skill of safeSkillsAdded) {
     const cleaned = skill.trim();
     if (!cleaned) continue;
     const norm = cleaned.toLowerCase();
@@ -57,11 +46,12 @@ function filterNewSafeSkills(
 }
 
 /**
- * Preserves 100% of the uploaded .docx layout, fonts, margins, and sections by
- * surgically appending only new safe transferable skills to the existing Skills
- * paragraph inside word/document.xml (preserving paragraph & run styling).
+ * STRICT SKILLS-ONLY DOCX PATCHER:
+ * Loads the exact uploaded .docx ZIP via JSZip and patches ONLY the Skills
+ * paragraph text inside word/document.xml, preserving every original font,
+ * table, margin, header, work history bullet, date, and degree 100% untouched.
  */
-async function buildFormatPreservingDocx(
+async function buildSkillsOnlyDocx(
   baseDocxBytes: Uint8Array,
   baseResumeText: string,
   tailor: TailoredResumeResult
@@ -73,7 +63,7 @@ async function buildFormatPreservingDocx(
   }
 
   const xml = await docFile.async("string");
-  const newSkills = filterNewSafeSkills(baseResumeText, tailor.safeSkillsToAdd);
+  const newSkills = filterNewSafeSkills(baseResumeText, tailor.safeSkillsAdded);
 
   if (newSkills.length === 0) {
     return baseDocxBytes;
@@ -81,7 +71,6 @@ async function buildFormatPreservingDocx(
 
   const skillsAdditionText = newSkills.join(", ");
 
-  // Match all <w:p ...>...</w:p> paragraphs in document order
   const paragraphRegex = /<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g;
   const paragraphs: Array<{
     full: string;
@@ -112,9 +101,8 @@ async function buildFormatPreservingDocx(
     });
   }
 
-  // Locate a Skills heading or inline Skills paragraph
   const skillsHeadingRegex =
-    /\b(skills|core competencies|key skills|technical skills|competencies|proficiencies)\b/i;
+    /\b(skills|core competencies|key skills|technical skills|competencies|proficiencies|skills\s*&\s*tools)\b/i;
 
   let targetIdx = -1;
   for (let i = 0; i < paragraphs.length; i++) {
@@ -122,14 +110,12 @@ async function buildFormatPreservingDocx(
     if (!txt) continue;
 
     if (skillsHeadingRegex.test(txt)) {
-      // Inline skills line like "Skills: Excel, Financial Modeling, ..."
-      if (txt.includes(":") && txt.split(":")[1].trim().length > 6) {
+      if (txt.includes(":") && txt.split(":")[1].trim().length > 4) {
         targetIdx = i;
         break;
       }
-      // Heading followed by a body paragraph
       for (let j = i + 1; j < Math.min(i + 4, paragraphs.length); j++) {
-        if (paragraphs[j].plainText.length > 6) {
+        if (paragraphs[j].plainText.length > 4) {
           targetIdx = j;
           break;
         }
@@ -142,7 +128,6 @@ async function buildFormatPreservingDocx(
 
   if (targetIdx !== -1) {
     const targetP = paragraphs[targetIdx];
-    // Reuse the last run's <w:rPr> styling if present so font/size match seamlessly
     const rPrMatches = Array.from(
       targetP.full.matchAll(/<w:rPr>[\s\S]*?<\/w:rPr>/g)
     );
@@ -161,9 +146,12 @@ async function buildFormatPreservingDocx(
     updatedXml =
       xml.slice(0, targetP.start) + patchedParagraph + xml.slice(targetP.end);
   } else {
-    // Fallback: insert a clean matching paragraph right before <w:sectPr or </w:body>
-    const fallbackP = `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Relevant Competencies: </w:t></w:r><w:r><w:t xml:space="preserve">${escapeXml(
-      skillsAdditionText
+    // Fallback if no explicit Skills paragraph exists: append a clean Skills paragraph before sectPr/body close
+    const fallbackP = `<w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Skills: </w:t></w:r><w:r><w:t xml:space="preserve">${escapeXml(
+      (tailor.updatedSkillsSection.length > 0
+        ? tailor.updatedSkillsSection
+        : newSkills
+      ).join(", ")
     )}</w:t></w:r></w:p>`;
     const sectIdx = xml.lastIndexOf("<w:sectPr");
     const bodyEndIdx = xml.lastIndexOf("</w:body>");
@@ -178,74 +166,109 @@ async function buildFormatPreservingDocx(
 }
 
 /**
- * Generates a crisp, single-column ATS-safe PDF preserving the exact original
- * text, headings, employers, dates, and structure from the base resume, while
- * seamlessly incorporating the safe transferable skills into the Skills section.
+ * STRICT SKILLS-ONLY PDF EXPORTER:
+ * Preserves the exact extracted line order, headings, employers, dates, degrees,
+ * and experience wording verbatim — modifying ONLY the Skills section text.
  */
-async function buildCleanAtsPdf(
+async function buildSkillsOnlyPdf(
   baseResumeText: string,
   companyName: string,
   tailor: TailoredResumeResult
 ): Promise<Uint8Array> {
-  const newSkills = filterNewSafeSkills(baseResumeText, tailor.safeSkillsToAdd);
+  const newSkills = filterNewSafeSkills(baseResumeText, tailor.safeSkillsAdded);
   const rawLines = baseResumeText.replace(/\r\n/g, "\n").split("\n");
 
   const skillsHeadingRegex =
     /^(?:skills|core competencies|key skills|technical skills|competencies|proficiencies|skills\s*&\s*tools)\b/i;
+  const nextSectionRegex =
+    /^(?:summary|profile|objective|experience|work experience|professional experience|internships|education|certifications|projects|achievements|awards|publications|languages|references)\b/i;
 
-  let skillsInjected = false;
-  const enrichedLines: string[] = [];
+  let skillsUpdated = false;
+  const outputLines: string[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
     const trimmed = line.trim();
 
-    if (!skillsInjected && newSkills.length > 0 && skillsHeadingRegex.test(trimmed)) {
+    if (!skillsUpdated && skillsHeadingRegex.test(trimmed)) {
+      // Case 1: Inline "Skills: Excel, Financial Modeling, ..."
       if (trimmed.includes(":") && trimmed.split(":")[1].trim().length > 4) {
-        const sep = /[,;|]\s*$/.test(trimmed) ? " " : ", ";
-        enrichedLines.push(`${trimmed}${sep}${newSkills.join(", ")}`);
-        skillsInjected = true;
+        if (newSkills.length > 0) {
+          const sep = /[,;|]\s*$/.test(trimmed) ? " " : ", ";
+          outputLines.push(`${trimmed}${sep}${newSkills.join(", ")}`);
+        } else {
+          outputLines.push(line);
+        }
+        skillsUpdated = true;
         continue;
       }
 
-      enrichedLines.push(line);
-      // Append onto the next non-empty line under the Skills heading
-      let nextIdx = i + 1;
-      while (nextIdx < rawLines.length && rawLines[nextIdx].trim() === "") {
-        enrichedLines.push(rawLines[nextIdx]);
-        nextIdx++;
+      // Case 2: Standalone "SKILLS" heading followed by skill lines until next section
+      outputLines.push(line);
+      let j = i + 1;
+      let lastSkillLineIdx = -1;
+      const skillBodyLines: string[] = [];
+
+      while (j < rawLines.length) {
+        const candidate = rawLines[j].trim();
+        if (
+          candidate &&
+          candidate.length <= 42 &&
+          ((candidate === candidate.toUpperCase() &&
+            /[A-Z]{3,}/.test(candidate) &&
+            !candidate.includes(",") &&
+            !candidate.includes("@")) ||
+            (nextSectionRegex.test(candidate) && !candidate.includes(":")))
+        ) {
+          break;
+        }
+        skillBodyLines.push(rawLines[j]);
+        if (candidate) lastSkillLineIdx = skillBodyLines.length - 1;
+        j++;
       }
-      if (nextIdx < rawLines.length) {
-        const nextLine = rawLines[nextIdx].trim();
-        const sep = /[,;|]\s*$/.test(nextLine) ? " " : ", ";
-        enrichedLines.push(`${nextLine}${sep}${newSkills.join(", ")}`);
-        skillsInjected = true;
-        i = nextIdx;
-        continue;
+
+      if (lastSkillLineIdx !== -1 && newSkills.length > 0) {
+        const targetLine = skillBodyLines[lastSkillLineIdx].trimEnd();
+        const sep = /[,;|]\s*$/.test(targetLine) ? " " : ", ";
+        skillBodyLines[lastSkillLineIdx] = `${targetLine}${sep}${newSkills.join(
+          ", "
+        )}`;
+      } else if (lastSkillLineIdx === -1 && tailor.updatedSkillsSection.length > 0) {
+        skillBodyLines.push(tailor.updatedSkillsSection.join(", "));
       }
+
+      outputLines.push(...skillBodyLines);
+      skillsUpdated = true;
+      i = j - 1;
+      continue;
     }
 
-    enrichedLines.push(line);
+    outputLines.push(line);
   }
 
-  if (!skillsInjected && newSkills.length > 0) {
-    enrichedLines.push("");
-    enrichedLines.push(`CORE COMPETENCIES: ${newSkills.join(", ")}`);
+  if (!skillsUpdated && (newSkills.length > 0 || tailor.updatedSkillsSection.length > 0)) {
+    outputLines.push("");
+    outputLines.push("SKILLS");
+    outputLines.push(
+      (tailor.updatedSkillsSection.length > 0
+        ? tailor.updatedSkillsSection
+        : newSkills
+      ).join(", ")
+    );
   }
 
   const pdfDoc = await PDFDocument.create();
-  pdfDoc.setTitle(`${companyName} - Tailored Resume`);
+  pdfDoc.setTitle(`${companyName} - Resume`);
   pdfDoc.setSubject(tailor.domainFocus || `Application for ${companyName}`);
-  pdfDoc.setKeywords([
-    ...tailor.targetedSkills,
-    ...tailor.safeSkillsToAdd,
-  ].slice(0, 20));
+  pdfDoc.setKeywords(
+    [...tailor.updatedSkillsSection, ...tailor.safeSkillsAdded].slice(0, 20)
+  );
 
   const regularFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
 
-  const pageWidth = 595.28; // A4 width in pt
-  const pageHeight = 841.89; // A4 height in pt
+  const pageWidth = 595.28; // A4 width
+  const pageHeight = 841.89; // A4 height
   const marginX = 44;
   const marginTop = 44;
   const marginBottom = 42;
@@ -290,7 +313,7 @@ async function buildCleanAtsPdf(
 
   let firstNonEmptySeen = false;
 
-  for (const rawLine of enrichedLines) {
+  for (const rawLine of outputLines) {
     const clean = sanitizeForPdfWinAnsi(rawLine).trim();
 
     if (!clean) {
@@ -305,9 +328,12 @@ async function buildCleanAtsPdf(
       clean.length <= 42 &&
       clean === clean.toUpperCase() &&
       /[A-Z]{3,}/.test(clean) &&
-      !clean.includes("@");
+      !clean.includes("@") &&
+      !clean.includes(",");
     const isKnownHeading =
-      clean.length <= 42 && sectionHeaderRegex.test(clean) && !clean.includes(":");
+      clean.length <= 42 &&
+      sectionHeaderRegex.test(clean) &&
+      !clean.includes(":");
 
     if (isTitleLine) {
       const fontSize = 15;
@@ -389,22 +415,32 @@ export interface BuiltTailoredResumeFile {
 }
 
 export async function buildCompanyTailoredResumeFile(params: {
+  firstName: string;
+  lastName: string;
   companyName: string;
   baseFormat: BaseResumeFormat;
   baseBytes: Uint8Array | null;
   baseResumeText: string;
   tailor: TailoredResumeResult;
 }): Promise<BuiltTailoredResumeFile> {
-  const { companyName, baseFormat, baseBytes, baseResumeText, tailor } = params;
+  const {
+    firstName,
+    lastName,
+    companyName,
+    baseFormat,
+    baseBytes,
+    baseResumeText,
+    tailor,
+  } = params;
 
   if (baseFormat === "docx" && baseBytes && baseBytes.byteLength > 0) {
-    const docxBytes = await buildFormatPreservingDocx(
+    const docxBytes = await buildSkillsOnlyDocx(
       baseBytes,
       baseResumeText,
       tailor
     );
     return {
-      fileName: buildCompanyResumeFilename(companyName, "docx"),
+      fileName: formatResumeFilename(firstName, lastName, companyName, "docx"),
       format: "docx",
       mimeType:
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -412,9 +448,9 @@ export async function buildCompanyTailoredResumeFile(params: {
     };
   }
 
-  const pdfBytes = await buildCleanAtsPdf(baseResumeText, companyName, tailor);
+  const pdfBytes = await buildSkillsOnlyPdf(baseResumeText, companyName, tailor);
   return {
-    fileName: buildCompanyResumeFilename(companyName, "pdf"),
+    fileName: formatResumeFilename(firstName, lastName, companyName, "pdf"),
     format: "pdf",
     mimeType: "application/pdf",
     bytes: pdfBytes,

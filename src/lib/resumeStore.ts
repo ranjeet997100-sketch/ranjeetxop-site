@@ -1,27 +1,46 @@
 import {
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
+  UserResumeProfile,
 } from "@/lib/types";
 
-const DB_NAME = "hr_outreach_resume_store_v1";
+const DB_NAME = "hr_outreach_resume_store_v2";
 const DB_VERSION = 1;
-const BASE_STORE = "base_resume";
+const PROFILE_STORE = "profiles";
+const BASE_STORE = "base_resumes";
 const TAILORED_STORE = "tailored_resumes";
 
-const LS_BASE_META_KEY = "hr_outreach_base_resume_meta_v2";
-const LS_TAILORED_META_KEY = "hr_outreach_tailored_resumes_meta_v2";
-
-// In-memory fallback map when IndexedDB is unavailable (e.g., restricted private mode)
+// In-memory fallback map when IndexedDB is unavailable (namespaced by userKey)
 const memoryBytesMap = new Map<string, Uint8Array>();
 
+export function getUserNamespace(email: string | null | undefined): string {
+  const clean = email?.trim().toLowerCase();
+  return clean ? `user:${clean}` : "user:local";
+}
+
+export function getUserStorageKey(
+  userKey: string,
+  suffix: "profile" | "baseResume" | "tailoredResumes" | "contacts" | "summary"
+): string {
+  return `${userKey}:${suffix}`;
+}
+
+interface StoredProfileRecord {
+  key: string; // `${userKey}:profile`
+  userKey: string;
+  profile: UserResumeProfile;
+}
+
 interface StoredBaseRecord {
-  key: "current";
+  key: string; // `${userKey}:baseResume`
+  userKey: string;
   meta: StoredBaseResumeMeta;
   bytes: ArrayBuffer | null;
 }
 
 interface StoredTailoredRecord {
-  id: string;
+  id: string; // `${userKey}:tailoredResumes:${slug}`
+  userKey: string;
   meta: SavedTailoredResumeMeta;
   bytes: ArrayBuffer;
 }
@@ -35,6 +54,9 @@ function openDb(): Promise<IDBDatabase | null> {
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
+        if (!db.objectStoreNames.contains(PROFILE_STORE)) {
+          db.createObjectStore(PROFILE_STORE, { keyPath: "key" });
+        }
         if (!db.objectStoreNames.contains(BASE_STORE)) {
           db.createObjectStore(BASE_STORE, { keyPath: "key" });
         }
@@ -56,18 +78,79 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-export async function saveBaseResume(
-  meta: StoredBaseResumeMeta,
-  bytes: Uint8Array | null
+export async function saveUserProfile(
+  userKey: string,
+  profile: UserResumeProfile
 ): Promise<void> {
-  if (bytes) {
-    memoryBytesMap.set("base:current", bytes);
-  } else {
-    memoryBytesMap.delete("base:current");
+  const storageKey = getUserStorageKey(userKey, "profile");
+
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(profile));
+  } catch {
+    // ignore storage quota errors
+  }
+
+  const db = await openDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(PROFILE_STORE, "readwrite");
+    const record: StoredProfileRecord = {
+      key: storageKey,
+      userKey,
+      profile,
+    };
+    tx.objectStore(PROFILE_STORE).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function loadUserProfile(
+  userKey: string
+): Promise<UserResumeProfile | null> {
+  const storageKey = getUserStorageKey(userKey, "profile");
+  const db = await openDb();
+
+  if (db) {
+    const record = await new Promise<StoredProfileRecord | undefined>(
+      (resolve) => {
+        const tx = db.transaction(PROFILE_STORE, "readonly");
+        const req = tx.objectStore(PROFILE_STORE).get(storageKey);
+        req.onsuccess = () =>
+          resolve(req.result as StoredProfileRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      }
+    );
+    if (record?.profile) {
+      return record.profile;
+    }
   }
 
   try {
-    localStorage.setItem(LS_BASE_META_KEY, JSON.stringify(meta));
+    const raw = localStorage.getItem(storageKey);
+    if (raw) return JSON.parse(raw) as UserResumeProfile;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function saveBaseResume(
+  userKey: string,
+  meta: StoredBaseResumeMeta,
+  bytes: Uint8Array | null
+): Promise<void> {
+  const storageKey = getUserStorageKey(userKey, "baseResume");
+
+  if (bytes) {
+    memoryBytesMap.set(storageKey, bytes);
+  } else {
+    memoryBytesMap.delete(storageKey);
+  }
+
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(meta));
   } catch {
     // ignore storage quota errors
   }
@@ -77,44 +160,48 @@ export async function saveBaseResume(
 
   await new Promise<void>((resolve) => {
     const tx = db.transaction(BASE_STORE, "readwrite");
-    const store = tx.objectStore(BASE_STORE);
     const record: StoredBaseRecord = {
-      key: "current",
+      key: storageKey,
+      userKey,
       meta,
       bytes: bytes ? toArrayBuffer(bytes) : null,
     };
-    store.put(record);
+    tx.objectStore(BASE_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
 }
 
-export async function loadBaseResume(): Promise<{
+export async function loadBaseResume(userKey: string): Promise<{
   meta: StoredBaseResumeMeta | null;
   bytes: Uint8Array | null;
 }> {
+  const storageKey = getUserStorageKey(userKey, "baseResume");
   const db = await openDb();
+
   if (db) {
-    const record = await new Promise<StoredBaseRecord | undefined>((resolve) => {
-      const tx = db.transaction(BASE_STORE, "readonly");
-      const req = tx.objectStore(BASE_STORE).get("current");
-      req.onsuccess = () => resolve(req.result as StoredBaseRecord | undefined);
-      req.onerror = () => resolve(undefined);
-    });
+    const record = await new Promise<StoredBaseRecord | undefined>(
+      (resolve) => {
+        const tx = db.transaction(BASE_STORE, "readonly");
+        const req = tx.objectStore(BASE_STORE).get(storageKey);
+        req.onsuccess = () =>
+          resolve(req.result as StoredBaseRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      }
+    );
 
     if (record?.meta) {
       const bytes = record.bytes ? new Uint8Array(record.bytes) : null;
-      if (bytes) memoryBytesMap.set("base:current", bytes);
+      if (bytes) memoryBytesMap.set(storageKey, bytes);
       return { meta: record.meta, bytes };
     }
   }
 
-  // Fallback to localStorage metadata + memory bytes
   try {
-    const raw = localStorage.getItem(LS_BASE_META_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       const meta = JSON.parse(raw) as StoredBaseResumeMeta;
-      return { meta, bytes: memoryBytesMap.get("base:current") ?? null };
+      return { meta, bytes: memoryBytesMap.get(storageKey) ?? null };
     }
   } catch {
     // ignore
@@ -122,21 +209,36 @@ export async function loadBaseResume(): Promise<{
   return { meta: null, bytes: null };
 }
 
+export function buildTailoredRecordId(
+  userKey: string,
+  companyName: string
+): string {
+  const companySlug = companyName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `${getUserStorageKey(userKey, "tailoredResumes")}:${
+    companySlug || "company"
+  }`;
+}
+
 export async function saveTailoredResume(
+  userKey: string,
   meta: SavedTailoredResumeMeta,
   bytes: Uint8Array
 ): Promise<void> {
+  const lsKey = getUserStorageKey(userKey, "tailoredResumes");
   memoryBytesMap.set(meta.id, bytes);
 
-  // Sync metadata list in localStorage as fallback
   try {
-    const existingRaw = localStorage.getItem(LS_TAILORED_META_KEY);
+    const existingRaw = localStorage.getItem(lsKey);
     const existing: SavedTailoredResumeMeta[] = existingRaw
       ? (JSON.parse(existingRaw) as SavedTailoredResumeMeta[])
       : [];
     const filtered = existing.filter((item) => item.id !== meta.id);
     filtered.unshift(meta);
-    localStorage.setItem(LS_TAILORED_META_KEY, JSON.stringify(filtered));
+    localStorage.setItem(lsKey, JSON.stringify(filtered));
   } catch {
     // ignore
   }
@@ -146,22 +248,24 @@ export async function saveTailoredResume(
 
   await new Promise<void>((resolve) => {
     const tx = db.transaction(TAILORED_STORE, "readwrite");
-    const store = tx.objectStore(TAILORED_STORE);
     const record: StoredTailoredRecord = {
       id: meta.id,
+      userKey,
       meta,
       bytes: toArrayBuffer(bytes),
     };
-    store.put(record);
+    tx.objectStore(TAILORED_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
 }
 
-export async function loadAllTailoredResumesMeta(): Promise<
-  SavedTailoredResumeMeta[]
-> {
+export async function loadAllTailoredResumesMeta(
+  userKey: string
+): Promise<SavedTailoredResumeMeta[]> {
+  const lsKey = getUserStorageKey(userKey, "tailoredResumes");
   const db = await openDb();
+
   if (db) {
     const records = await new Promise<StoredTailoredRecord[]>((resolve) => {
       const tx = db.transaction(TAILORED_STORE, "readonly");
@@ -171,20 +275,22 @@ export async function loadAllTailoredResumesMeta(): Promise<
       req.onerror = () => resolve([]);
     });
 
-    if (records.length > 0) {
-      for (const r of records) {
+    const userRecords = records.filter((r) => r.userKey === userKey);
+    if (userRecords.length > 0) {
+      for (const r of userRecords) {
         if (r.bytes) memoryBytesMap.set(r.id, new Uint8Array(r.bytes));
       }
-      return records
+      return userRecords
         .map((r) => r.meta)
         .sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
     }
   }
 
   try {
-    const raw = localStorage.getItem(LS_TAILORED_META_KEY);
+    const raw = localStorage.getItem(lsKey);
     if (raw) {
-      return JSON.parse(raw) as SavedTailoredResumeMeta[];
+      const parsed = JSON.parse(raw) as SavedTailoredResumeMeta[];
+      return parsed.filter((m) => m.userKey === userKey);
     }
   } catch {
     // ignore
@@ -219,15 +325,19 @@ export async function loadTailoredResumeBytes(
   return null;
 }
 
-export async function deleteTailoredResume(id: string): Promise<void> {
+export async function deleteTailoredResume(
+  userKey: string,
+  id: string
+): Promise<void> {
+  const lsKey = getUserStorageKey(userKey, "tailoredResumes");
   memoryBytesMap.delete(id);
 
   try {
-    const raw = localStorage.getItem(LS_TAILORED_META_KEY);
+    const raw = localStorage.getItem(lsKey);
     if (raw) {
       const list = JSON.parse(raw) as SavedTailoredResumeMeta[];
       localStorage.setItem(
-        LS_TAILORED_META_KEY,
+        lsKey,
         JSON.stringify(list.filter((item) => item.id !== id))
       );
     }

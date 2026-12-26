@@ -23,3 +23,61 @@ export function maskEmail(email: string): string {
   const starsCount = Math.min(Math.max(local.length - 2, 3), 5);
   return `${local[0]}${"*".repeat(starsCount)}${local[local.length - 1]}@${domain}`;
 }
+
+function normalizeSlugPart(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/**
+ * Formats a standardized, lowercase, underscore-separated tailored resume filename:
+ * `${first}_${last}_${company}_resume.${ext}`
+ * Example: ("Ranjeet", "Sharma", "Airtel Payments Bank", "pdf")
+ *   -> "ranjeet_sharma_airtel_payments_bank_resume.pdf"
+ */
+export function formatResumeFilename(
+  firstName: string,
+  lastName: string,
+  companyName: string,
+  ext = "pdf"
+): string {
+  const first = normalizeSlugPart(firstName) || "candidate";
+  const last = normalizeSlugPart(lastName);
+  const company = normalizeSlugPart(companyName) || "company";
+  const cleanExt = ext.trim().replace(/^\.+/, "").toLowerCase() || "pdf";
+
+  const base = [first, last, company, "resume"]
+    .filter(Boolean)
+    .join("_")
+    .replace(/_+/g, "_");
+
+  return `${base}.${cleanExt}`;
+}
+
+/**
+ * Splits a full name string into clean normalized firstName and lastName.
+ */
+export function splitFullName(fullName: string): {
+  firstName: string;
+  lastName: string;
+} {
+  const tokens = fullName
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-zA-Z0-9'-]/g, ""))
+    .filter(Boolean);
+
+  if (tokens.length === 0) {
+    return { firstName: "", lastName: "" };
+  }
+  if (tokens.length === 1) {
+    return { firstName: tokens[0], lastName: "" };
+  }
+  return {
+    firstName: tokens[0],
+    lastName: tokens[tokens.length - 1],
+  };
+}

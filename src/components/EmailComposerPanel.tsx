@@ -28,6 +28,7 @@ import {
   HrContact,
   SavedTailoredResumeMeta,
   SUPPORT_EMAIL,
+  UserResumeProfile,
 } from "@/lib/types";
 
 interface EmailComposerPanelProps {
@@ -36,6 +37,7 @@ interface EmailComposerPanelProps {
   onSelectContactId: (id: string) => void;
   tailoredNotes: string;
   setTailoredNotes: (value: string) => void;
+  userProfile: UserResumeProfile | null;
   baseResumeText: string;
   tailoredResumes: SavedTailoredResumeMeta[];
   onUpdateContactStatus: (
@@ -54,6 +56,7 @@ export default function EmailComposerPanel({
   onSelectContactId,
   tailoredNotes,
   setTailoredNotes,
+  userProfile,
   baseResumeText,
   tailoredResumes,
   onUpdateContactStatus,
@@ -70,9 +73,13 @@ export default function EmailComposerPanel({
   const [location, setLocation] = useState(
     selectedContact?.corporateOfficeLocation ?? ""
   );
-  const [role, setRole] = useState(selectedContact?.role ?? "");
+  const [role, setRole] = useState(
+    selectedContact?.role || userProfile?.defaultRole || ""
+  );
   const [category, setCategory] = useState(selectedContact?.category ?? "");
-  const [senderName, setSenderName] = useState("");
+  const [senderName, setSenderName] = useState(
+    userProfile?.fullName || session?.user?.name || ""
+  );
   const [tone, setTone] = useState<EmailTone>("Formal");
 
   const [subject, setSubject] = useState("");
@@ -116,6 +123,17 @@ export default function EmailComposerPanel({
     );
   }, [tailoredResumes, selectedContact, companyName]);
 
+  // Auto-prefill Sender Name & Default Role from the user's saved Gmail-scoped profile
+  useEffect(() => {
+    const autoName = userProfile?.fullName || session?.user?.name || "";
+    if (autoName) {
+      setSenderName(autoName);
+    }
+    if (!selectedContact?.role && userProfile?.defaultRole) {
+      setRole(userProfile.defaultRole);
+    }
+  }, [userProfile, session?.user?.name, selectedContact?.role]);
+
   // Sync composer fields when selectedContact changes
   useEffect(() => {
     if (!selectedContact) return;
@@ -123,11 +141,11 @@ export default function EmailComposerPanel({
     setCustomEmail("");
     setCompanyName(selectedContact.companyName);
     setLocation(selectedContact.corporateOfficeLocation);
-    setRole(selectedContact.role);
+    setRole(selectedContact.role || userProfile?.defaultRole || "");
     setCategory(selectedContact.category);
     setError(null);
     setSendSuccess(null);
-  }, [selectedContact]);
+  }, [selectedContact, userProfile?.defaultRole]);
 
   // Auto-attach matching company tailored resume (from IndexedDB) whenever contact/saved resume updates
   useEffect(() => {
@@ -175,11 +193,11 @@ export default function EmailComposerPanel({
       (matchingTailoredResume
         ? [
             matchingTailoredResume.result.outreachHighlights,
-            `Safe aligned skills: ${matchingTailoredResume.result.safeSkillsToAdd.join(
+            `Safe aligned skills: ${matchingTailoredResume.result.safeSkillsAdded.join(
               ", "
             )}`,
           ].join("\n")
-        : "");
+        : userProfile?.summary || "");
 
     try {
       const res = await fetch("/api/generate-email", {
@@ -189,12 +207,13 @@ export default function EmailComposerPanel({
           companyName,
           hrEmail: maskEmail(effectiveRecipientEmail),
           corporateOfficeLocation: location,
-          role,
+          role: role || userProfile?.defaultRole || "",
           category,
           tone,
           tailoredNotes: effectiveNotes,
           resumeSummary: baseResumeText.slice(0, 4000),
-          senderName: senderName || session?.user?.name || "",
+          senderName:
+            senderName || userProfile?.fullName || session?.user?.name || "",
         }),
       });
 

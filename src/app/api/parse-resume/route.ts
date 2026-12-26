@@ -2,10 +2,223 @@ import { NextRequest, NextResponse } from "next/server";
 import mammoth from "mammoth";
 import { extractText } from "unpdf";
 import { requireApiAuth } from "@/lib/auth";
+import { splitFullName } from "@/lib/format";
+import {
+  extractJsonFromModelText,
+  GEMINI_MODEL,
+  getGeminiClient,
+} from "@/lib/gemini";
+import { UserResumeProfile } from "@/lib/types";
 
 export const runtime = "nodejs";
 
 const MAX_RESUME_FILE_BYTES = 4 * 1024 * 1024; // 4 MB
+
+const PROFILE_SCHEMA = {
+  type: "object",
+  properties: {
+    firstName: {
+      type: "string",
+      description: "Candidate's first name extracted from the resume header.",
+    },
+    lastName: {
+      type: "string",
+      description: "Candidate's last name extracted from the resume header.",
+    },
+    fullName: {
+      type: "string",
+      description: "Candidate's full name exactly as written on the resume.",
+    },
+    defaultRole: {
+      type: "string",
+      description:
+        "Short target role / professional headline inferred strictly from the resume (e.g., Financial Analyst, FinTech Operations Analyst, Equity Research Associate).",
+    },
+    skills: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "List of skills currently present in the resume's Skills / Core Competencies section.",
+    },
+    summary: {
+      type: "string",
+      description:
+        "Concise 2-3 sentence factual summary of the candidate's actual background from the resume.",
+    },
+  },
+  required: [
+    "firstName",
+    "lastName",
+    "fullName",
+    "defaultRole",
+    "skills",
+    "summary",
+  ],
+};
+
+function extractProfileWithRegex(
+  resumeText: string,
+  fileName: string
+): UserResumeProfile {
+  const lines = resumeText
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Best-effort full name from first clean header line (avoiding email/phone/URLs)
+  let fullName = "";
+  for (const line of lines.slice(0, 6)) {
+    if (
+      line.length >= 3 &&
+      line.length <= 50 &&
+      !line.includes("@") &&
+      !/https?:\/\//i.test(line) &&
+      !/\d{5,}/.test(line) &&
+      /^[a-zA-Z][a-zA-Z\s.'-]+$/.test(line)
+    ) {
+      fullName = line;
+      break;
+    }
+  }
+
+  if (!fullName) {
+    const baseFromFile = fileName
+      .replace(/\.[^.]+$/, "")
+      .replace(/[_-]+/g, " ")
+      .replace(/\b(resume|cv|updated|final)\b/gi, "")
+      .trim();
+    if (baseFromFile && /^[a-zA-Z\s]+$/.test(baseFromFile)) {
+      fullName = baseFromFile;
+    }
+  }
+
+  const { firstName, lastName } = splitFullName(fullName);
+
+  // Extract skills from Skills section if present
+  const skillsHeadingRegex =
+    /^(?:skills|core competencies|key skills|technical skills|competencies|proficiencies|skills\s*&\s*tools)\b/i;
+  const sectionStopRegex =
+    /^(?:experience|work experience|professional experience|education|projects|certifications|achievements|awards|internships|languages|summary|profile)\b/i;
+
+  const skills: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!skillsHeadingRegex.test(line)) continue;
+
+    let rawSkillsBlock = "";
+    if (line.includes(":") && line.split(":")[1].trim().length > 2) {
+      rawSkillsBlock = line.split(":").slice(1).join(":");
+    } else {
+      const collected: string[] = [];
+      for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+        if (sectionStopRegex.test(lines[j])) break;
+        collected.push(lines[j]);
+      }
+      rawSkillsBlock = collected.join(", ");
+    }
+
+    for (const token of rawSkillsBlock.split(/[,|•·;\n]+/)) {
+      const clean = token.replace(/^[-*]\s*/, "").trim();
+      if (clean && clean.length <= 45) {
+        skills.push(clean);
+      }
+    }
+    break;
+  }
+
+  // Infer a default role headline from line 2 or 3 if it looks like a title
+  let defaultRole = "";
+  for (const line of lines.slice(1, 5)) {
+    if (
+      line !== fullName &&
+      line.length >= 4 &&
+      line.length <= 65 &&
+      !line.includes("@") &&
+      !/\d{6,}/.test(line) &&
+      !/^(?:summary|profile|objective|education|experience|skills)$/i.test(line)
+    ) {
+      defaultRole = line;
+      break;
+    }
+  }
+
+  // Extract a short summary snippet
+  const summaryLines = lines
+    .slice(1, 7)
+    .filter((l) => l.length > 35 && !l.includes("@"))
+    .slice(0, 2);
+  const summary = summaryLines.join(" ").slice(0, 320);
+
+  return {
+    firstName,
+    lastName,
+    fullName: fullName || [firstName, lastName].filter(Boolean).join(" "),
+    defaultRole,
+    skills: Array.from(new Set(skills)).slice(0, 20),
+    summary,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function extractProfileWithGeminiOrFallback(
+  resumeText: string,
+  fileName: string
+): Promise<UserResumeProfile> {
+  const regexFallback = extractProfileWithRegex(resumeText, fileName);
+
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    return regexFallback;
+  }
+
+  try {
+    const ai = getGeminiClient();
+    const interaction = await ai.interactions.create({
+      model: GEMINI_MODEL,
+      store: false,
+      system_instruction:
+        "Extract factual candidate profile fields strictly from the provided resume text. Never invent details. Return valid JSON matching the schema.",
+      input: `Extract firstName, lastName, fullName, defaultRole, skills, and summary from this resume:\n\n${resumeText.slice(
+        0,
+        12000
+      )}`,
+      response_format: {
+        type: "text",
+        mime_type: "application/json",
+        schema: PROFILE_SCHEMA,
+      },
+    });
+
+    const parsed = extractJsonFromModelText<{
+      firstName?: string;
+      lastName?: string;
+      fullName?: string;
+      defaultRole?: string;
+      skills?: string[];
+      summary?: string;
+    }>(interaction.output_text);
+
+    const fullName = (parsed.fullName || regexFallback.fullName || "").trim();
+    const split = splitFullName(fullName);
+    const firstName = (parsed.firstName || split.firstName || regexFallback.firstName).trim();
+    const lastName = (parsed.lastName || split.lastName || regexFallback.lastName).trim();
+
+    return {
+      firstName,
+      lastName,
+      fullName: fullName || [firstName, lastName].filter(Boolean).join(" "),
+      defaultRole: (parsed.defaultRole || regexFallback.defaultRole || "").trim(),
+      skills:
+        Array.isArray(parsed.skills) && parsed.skills.length > 0
+          ? parsed.skills.map((s) => s.trim()).filter(Boolean).slice(0, 25)
+          : regexFallback.skills,
+      summary: (parsed.summary || regexFallback.summary || "").trim(),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch {
+    return regexFallback;
+  }
+}
 
 export async function POST(req: NextRequest) {
   const authError = await requireApiAuth();
@@ -75,10 +288,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const profile = await extractProfileWithGeminiOrFallback(
+      extractedText,
+      file.name
+    );
+
     return NextResponse.json({
       fileName: file.name,
       format,
       text: extractedText,
+      profile,
     });
   } catch (err) {
     const message =

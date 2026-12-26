@@ -23,25 +23,21 @@ export interface ImportedSummaryMetrics {
   rawSummaryRows: Array<{ label: string; value: string }>;
 }
 
-export interface RewrittenBullet {
-  originalFocus: string;
-  tailoredBullet: string;
-  jdAlignment: string;
-}
-
-export interface KeywordGapItem {
-  keyword: string;
-  status: "present" | "partial" | "missing";
-  action: string;
+export interface UserResumeProfile {
+  firstName: string;
+  lastName: string;
+  fullName: string;
+  defaultRole: string;
+  skills: string[];
+  summary: string;
+  updatedAt: string;
 }
 
 export interface TailoredResumeResult {
   domainFocus: string;
-  suggestedHeadline: string;
-  safeSkillsToAdd: string[];
-  targetedSkills: string[];
-  rewrittenBullets: RewrittenBullet[];
-  keywordGapChecklist: KeywordGapItem[];
+  updatedSkillsSection: string[];
+  safeSkillsAdded: string[];
+  skillsRationale: string;
   outreachHighlights: string;
 }
 
@@ -56,6 +52,7 @@ export interface StoredBaseResumeMeta {
 
 export interface SavedTailoredResumeMeta {
   id: string;
+  userKey: string;
   contactId: string;
   companyName: string;
   fileName: string;

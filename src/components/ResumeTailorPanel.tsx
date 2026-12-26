@@ -1,6 +1,7 @@
 "use client";
 
 import { ChangeEvent, useMemo, useRef, useState } from "react";
+import { useSession } from "next-auth/react";
 import {
   AlertCircle,
   Archive,
@@ -21,18 +22,21 @@ import {
   Square,
   Trash2,
   Upload,
+  UserCheck,
 } from "lucide-react";
-import { maskEmail } from "@/lib/format";
+import { maskEmail, splitFullName } from "@/lib/format";
 import {
   buildCompanyTailoredResumeFile,
   buildTailoredResumesZip,
   triggerBlobDownload,
 } from "@/lib/resumeBuilder";
 import {
+  buildTailoredRecordId,
   deleteTailoredResume,
   loadTailoredResumeBytes,
   saveBaseResume,
   saveTailoredResume,
+  saveUserProfile,
 } from "@/lib/resumeStore";
 import {
   BaseResumeFormat,
@@ -40,6 +44,7 @@ import {
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
   TailoredResumeResult,
+  UserResumeProfile,
 } from "@/lib/types";
 
 const COMPANY_REQUEST_TIMEOUT_MS = 45_000;
@@ -50,6 +55,10 @@ interface FailedCompanyItem {
 }
 
 interface ResumeTailorPanelProps {
+  userKey: string;
+  activeGmailEmail: string | null;
+  userProfile: UserResumeProfile | null;
+  onUserProfileUpdated: (profile: UserResumeProfile) => void;
   baseResumeMeta: StoredBaseResumeMeta | null;
   baseResumeBytes: Uint8Array | null;
   onBaseResumeUpdated: (
@@ -68,6 +77,10 @@ interface ResumeTailorPanelProps {
 }
 
 export default function ResumeTailorPanel({
+  userKey,
+  activeGmailEmail,
+  userProfile,
+  onUserProfileUpdated,
   baseResumeMeta,
   baseResumeBytes,
   onBaseResumeUpdated,
@@ -79,11 +92,13 @@ export default function ResumeTailorPanel({
   onJumpToContacts,
   onUseTailoredInEmail,
 }: ResumeTailorPanelProps) {
+  const { data: session } = useSession();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBatchRef = useRef(false);
   const activeAbortRef = useRef<AbortController | null>(null);
 
   const [scope, setScope] = useState<"selected" | "filtered">("selected");
+  const [showProfileEditor, setShowProfileEditor] = useState(false);
   const [parsingFile, setParsingFile] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -153,6 +168,7 @@ export default function ResumeTailorPanel({
         text?: string;
         fileName?: string;
         format?: BaseResumeFormat;
+        profile?: UserResumeProfile;
         error?: string;
       };
 
@@ -177,12 +193,42 @@ export default function ResumeTailorPanel({
           sizeBytes: rawBytes.byteLength,
         };
 
-        await saveBaseResume(meta, rawBytes);
+        // Ensure firstName/lastName fallback cleanly to Google profile name if resume header lacked a name
+        const fallbackFromGoogle = splitFullName(session?.user?.name || "");
+        const extractedProfile: UserResumeProfile = data.profile
+          ? {
+              ...data.profile,
+              firstName: data.profile.firstName || fallbackFromGoogle.firstName,
+              lastName: data.profile.lastName || fallbackFromGoogle.lastName,
+              fullName:
+                data.profile.fullName ||
+                session?.user?.name ||
+                [data.profile.firstName, data.profile.lastName]
+                  .filter(Boolean)
+                  .join(" "),
+              updatedAt: new Date().toISOString(),
+            }
+          : {
+              firstName: fallbackFromGoogle.firstName,
+              lastName: fallbackFromGoogle.lastName,
+              fullName: session?.user?.name || "",
+              defaultRole: "",
+              skills: [],
+              summary: "",
+              updatedAt: new Date().toISOString(),
+            };
+
+        await Promise.all([
+          saveBaseResume(userKey, meta, rawBytes),
+          saveUserProfile(userKey, extractedProfile),
+        ]);
+
         onBaseResumeUpdated(meta, rawBytes);
+        onUserProfileUpdated(extractedProfile);
         setStatusNotice(
-          `Loaded "${meta.fileName}" (${format.toUpperCase()}, ${(
-            meta.sizeBytes / 1024
-          ).toFixed(1)} KB). Original structure & format saved locally.`
+          `Saved "${meta.fileName}" and extracted profile (${
+            extractedProfile.fullName || "Candidate"
+          }) under ${activeGmailEmail || "local profile"}. You won't need to upload again.`
         );
       }
     } catch {
@@ -193,30 +239,42 @@ export default function ResumeTailorPanel({
     }
   }
 
-  async function handleManualTextEdit(newText: string) {
-    const meta: StoredBaseResumeMeta = baseResumeMeta
-      ? { ...baseResumeMeta, text: newText }
-      : {
-          fileName: "Base_Resume.txt",
-          format: "txt",
-          mimeType: "text/plain",
-          text: newText,
-          uploadedAt: new Date().toISOString(),
-          sizeBytes: new TextEncoder().encode(newText).byteLength,
-        };
-    await saveBaseResume(meta, baseResumeBytes);
-    onBaseResumeUpdated(meta, baseResumeBytes);
+  async function handleProfileFieldUpdate(
+    patch: Partial<Pick<UserResumeProfile, "firstName" | "lastName" | "defaultRole">>
+  ) {
+    const base: UserResumeProfile = userProfile ?? {
+      firstName: "",
+      lastName: "",
+      fullName: "",
+      defaultRole: "",
+      skills: [],
+      summary: "",
+      updatedAt: new Date().toISOString(),
+    };
+    const nextFirst = patch.firstName !== undefined ? patch.firstName : base.firstName;
+    const nextLast = patch.lastName !== undefined ? patch.lastName : base.lastName;
+    const updated: UserResumeProfile = {
+      ...base,
+      ...patch,
+      fullName: [nextFirst, nextLast].filter(Boolean).join(" ").trim() || base.fullName,
+      updatedAt: new Date().toISOString(),
+    };
+    await saveUserProfile(userKey, updated);
+    onUserProfileUpdated(updated);
   }
 
   /**
-   * Tailors a single company with a strict timeout, saves immediately to IndexedDB,
-   * and pushes the saved card into React state right away so the UI updates instantly.
+   * Tailors ONLY the Skills section for a single company with a strict timeout,
+   * builds the format-preserving file with exact `firstname_lastname_companyname_resume.<ext>` name,
+   * saves immediately to user-scoped IndexedDB, and renders in the right-hand list instantly.
    */
   async function tailorAndSaveSingleCompany(
     contact: HrContact
-  ): Promise<{ ok: true; meta: SavedTailoredResumeMeta } | { ok: false; error: string }> {
+  ): Promise<
+    { ok: true; meta: SavedTailoredResumeMeta } | { ok: false; error: string }
+  > {
     if (!baseResumeMeta?.text.trim()) {
-      return { ok: false, error: "Base resume text is empty." };
+      return { ok: false, error: "Please upload your base resume first." };
     }
 
     const controller = new AbortController();
@@ -229,6 +287,7 @@ export default function ResumeTailorPanel({
     }, COMPANY_REQUEST_TIMEOUT_MS);
 
     try {
+      const effectiveRole = contact.role || userProfile?.defaultRole || "";
       const res = await fetch("/api/tailor-resume", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -236,9 +295,10 @@ export default function ResumeTailorPanel({
         body: JSON.stringify({
           resumeText: baseResumeMeta.text,
           companyName: contact.companyName,
-          role: contact.role,
+          role: effectiveRole,
           category: contact.category,
           corporateOfficeLocation: contact.corporateOfficeLocation,
+          existingSkills: userProfile?.skills ?? [],
         }),
       });
 
@@ -256,7 +316,15 @@ export default function ResumeTailorPanel({
         };
       }
 
+      const fallbackName = splitFullName(
+        userProfile?.fullName || session?.user?.name || ""
+      );
+      const firstName = userProfile?.firstName || fallbackName.firstName;
+      const lastName = userProfile?.lastName || fallbackName.lastName;
+
       const built = await buildCompanyTailoredResumeFile({
+        firstName,
+        lastName,
         companyName: contact.companyName,
         baseFormat: baseResumeMeta.format,
         baseBytes: baseResumeBytes,
@@ -264,27 +332,25 @@ export default function ResumeTailorPanel({
         tailor: data.result,
       });
 
-      const id = `tr-${contact.companyName
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")}`;
+      const id = buildTailoredRecordId(userKey, contact.companyName);
 
       const meta: SavedTailoredResumeMeta = {
         id,
+        userKey,
         contactId: contact.id,
         companyName: contact.companyName,
         fileName: built.fileName,
         format: built.format,
         mimeType: built.mimeType,
-        role: contact.role,
+        role: effectiveRole,
         category: contact.category,
         generatedAt: new Date().toISOString(),
         sizeBytes: built.bytes.byteLength,
         result: data.result,
       };
 
-      // Immediately persist to IndexedDB and render card in right-hand list
-      await saveTailoredResume(meta, built.bytes);
+      // Immediately persist under user's Gmail namespace and update UI right away
+      await saveTailoredResume(userKey, meta, built.bytes);
 
       setTailoredResumes((prev) => {
         const withoutOld = prev.filter((item) => item.id !== meta.id);
@@ -300,7 +366,9 @@ export default function ResumeTailorPanel({
       if (timedOut) {
         return {
           ok: false,
-          error: `Timed out after ${COMPANY_REQUEST_TIMEOUT_MS / 1000}s while waiting for Gemini.`,
+          error: `Timed out after ${
+            COMPANY_REQUEST_TIMEOUT_MS / 1000
+          }s while waiting for Gemini.`,
         };
       }
       if (err instanceof Error && err.name === "AbortError") {
@@ -371,9 +439,11 @@ export default function ResumeTailorPanel({
 
     if (succeeded > 0 || failedCount > 0) {
       setStatusNotice(
-        `Saved ${succeeded} tailored resume${succeeded === 1 ? "" : "s"} immediately to browser storage${
-          cancelBatchRef.current ? " (batch stopped early)" : ""
-        }${failedCount > 0 ? ` · ${failedCount} failed (retry below)` : ""}.`
+        `Saved ${succeeded} skills-tailored resume${
+          succeeded === 1 ? "" : "s"
+        } immediately${cancelBatchRef.current ? " (batch stopped early)" : ""}${
+          failedCount > 0 ? ` · ${failedCount} failed (retry below)` : ""
+        }.`
       );
     }
   }
@@ -390,9 +460,7 @@ export default function ResumeTailorPanel({
 
     const outcome = await tailorAndSaveSingleCompany(item.contact);
     if (outcome.ok) {
-      setStatusNotice(
-        `Saved ${outcome.meta.fileName} immediately to browser storage.`
-      );
+      setStatusNotice(`Saved ${outcome.meta.fileName} immediately.`);
     } else {
       setFailedCompanies((prev) =>
         prev.map((f) =>
@@ -447,28 +515,23 @@ export default function ResumeTailorPanel({
   }
 
   async function handleDeleteSaved(id: string) {
-    await deleteTailoredResume(id);
+    await deleteTailoredResume(userKey, id);
     setTailoredResumes((prev) => prev.filter((item) => item.id !== id));
   }
 
   async function handleCopyTailored(item: SavedTailoredResumeMeta) {
     const r = item.result;
     const text = [
-      `${item.companyName} — ${r.domainFocus}`,
+      `${item.fileName} — ${r.domainFocus}`,
       "",
-      "SUGGESTED HEADLINE / SUMMARY ALIGNMENT",
-      r.suggestedHeadline,
+      "SAFE TRANSFERABLE SKILLS ADDED (SKILLS SECTION ONLY)",
+      r.safeSkillsAdded.join(", "),
       "",
-      "SAFE TRANSFERABLE SKILLS ADDED / HIGHLIGHTED",
-      r.safeSkillsToAdd.join(", "),
+      "COMPLETE UPDATED SKILLS SECTION",
+      r.updatedSkillsSection.join(", "),
       "",
-      "PRIORITIZED SKILLS",
-      r.targetedSkills.join(", "),
-      "",
-      "FACT-PRESERVING BULLET REFINEMENTS",
-      ...r.rewrittenBullets.map(
-        (b) => `- [${b.originalFocus}] ${b.tailoredBullet}`
-      ),
+      "ALIGNMENT NOTE",
+      r.skillsRationale,
     ].join("\n");
 
     try {
@@ -482,16 +545,27 @@ export default function ResumeTailorPanel({
 
   return (
     <div className="grid gap-6 lg:grid-cols-12">
-      {/* Left Column: Base Resume Upload & Auto-Synced Target Companies */}
+      {/* Left Column: Auto-Saved Per-Gmail Resume Profile & Target Companies */}
       <div className="space-y-5 lg:col-span-5">
-        {/* Base Resume Card */}
+        {/* Per-Gmail Saved Resume Profile Card */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
             <div className="flex items-center gap-2">
-              <FileText className="h-4 w-4 text-indigo-600" />
-              <h2 className="text-sm font-bold text-slate-950">
-                Base Resume (.pdf / .docx / .txt)
-              </h2>
+              {baseResumeMeta ? (
+                <UserCheck className="h-4 w-4 text-emerald-600" />
+              ) : (
+                <FileText className="h-4 w-4 text-indigo-600" />
+              )}
+              <div>
+                <h2 className="text-sm font-bold text-slate-950">
+                  {baseResumeMeta
+                    ? "Saved Resume Profile"
+                    : "Upload Base Resume (.pdf / .docx / .txt)"}
+                </h2>
+                <p className="font-mono text-[10px] text-slate-500">
+                  Scoped to: {activeGmailEmail || "Local browser profile"}
+                </p>
+              </div>
             </div>
 
             <div>
@@ -506,50 +580,188 @@ export default function ResumeTailorPanel({
                 type="button"
                 disabled={parsingFile}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-950 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                  baseResumeMeta
+                    ? "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                    : "bg-slate-950 text-white hover:bg-slate-800"
+                }`}
+              >
+                {parsingFile ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload
+                    className={`h-3.5 w-3.5 ${
+                      baseResumeMeta ? "text-slate-500" : "text-emerald-400"
+                    }`}
+                  />
+                )}
+                {parsingFile
+                  ? "Extracting..."
+                  : baseResumeMeta
+                    ? "Replace Resume"
+                    : "Upload Resume"}
+              </button>
+            </div>
+          </div>
+
+          {!baseResumeMeta ? (
+            <div className="mt-4 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-6 text-center">
+              <p className="text-xs font-semibold text-slate-800">
+                Upload once — auto-saved to your Gmail profile
+              </p>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                We extract your name, headline role, and current skills
+                automatically and save your original file locally under{" "}
+                <code className="font-mono">
+                  {activeGmailEmail || "local"}
+                </code>
+                . Work history, dates, and degrees are never altered.
+              </p>
+              <button
+                type="button"
+                disabled={parsingFile}
+                onClick={() => fileInputRef.current?.click()}
+                className="mt-3.5 inline-flex items-center gap-1.5 rounded-xl bg-slate-950 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 {parsingFile ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Upload className="h-3.5 w-3.5 text-emerald-400" />
                 )}
-                {baseResumeMeta ? "Replace File" : "Upload Resume"}
+                Choose .pdf, .docx, or .txt
               </button>
             </div>
-          </div>
-
-          {baseResumeMeta && (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs">
-              <div className="flex items-center gap-2 truncate">
-                <FileCheck2 className="h-4 w-4 shrink-0 text-emerald-700" />
-                <span className="truncate font-mono font-semibold text-emerald-950">
-                  {baseResumeMeta.fileName}
+          ) : (
+            <div className="mt-3.5 space-y-3">
+              {/* Saved Resume Status Banner */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FileCheck2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <div className="min-w-0">
+                    <p className="truncate font-semibold text-emerald-950">
+                      {userProfile?.fullName || "Saved Base Resume"}
+                    </p>
+                    <p className="truncate font-mono text-[10px] text-emerald-800">
+                      {baseResumeMeta.fileName} ·{" "}
+                      {baseResumeMeta.format.toUpperCase()} ·{" "}
+                      {(baseResumeMeta.sizeBytes / 1024).toFixed(1)} KB
+                    </p>
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                  Auto-Saved
                 </span>
               </div>
-              <span className="rounded bg-white px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-emerald-800">
-                {baseResumeMeta.format} ·{" "}
-                {(baseResumeMeta.sizeBytes / 1024).toFixed(1)} KB
-              </span>
+
+              {userProfile?.defaultRole && (
+                <div className="text-xs text-slate-600">
+                  <span className="font-semibold text-slate-800">
+                    Default Role:
+                  </span>{" "}
+                  {userProfile.defaultRole}
+                </div>
+              )}
+
+              {userProfile && userProfile.skills.length > 0 && (
+                <div>
+                  <p className="text-[11px] font-semibold text-slate-500">
+                    Current Base Skills ({userProfile.skills.length})
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {userProfile.skills.slice(0, 12).map((s) => (
+                      <span
+                        key={s}
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-700"
+                      >
+                        {s}
+                      </span>
+                    ))}
+                    {userProfile.skills.length > 12 && (
+                      <span className="px-1.5 py-0.5 text-[11px] text-slate-400">
+                        +{userProfile.skills.length - 12} more
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Optional Collapsible Profile Details */}
+              <div className="border-t border-slate-100 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileEditor((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-950"
+                >
+                  {showProfileEditor ? (
+                    <>
+                      <ChevronUp className="h-3.5 w-3.5" />
+                      Hide Name / Role Settings
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="h-3.5 w-3.5" />
+                      Edit Extracted Name / Default Role
+                    </>
+                  )}
+                </button>
+
+                {showProfileEditor && (
+                  <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        First Name (Filename)
+                      </label>
+                      <input
+                        type="text"
+                        value={userProfile?.firstName ?? ""}
+                        onChange={(e) =>
+                          handleProfileFieldUpdate({
+                            firstName: e.target.value,
+                          })
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Last Name (Filename)
+                      </label>
+                      <input
+                        type="text"
+                        value={userProfile?.lastName ?? ""}
+                        onChange={(e) =>
+                          handleProfileFieldUpdate({ lastName: e.target.value })
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                        Default Target Role
+                      </label>
+                      <input
+                        type="text"
+                        value={userProfile?.defaultRole ?? ""}
+                        onChange={(e) =>
+                          handleProfileFieldUpdate({
+                            defaultRole: e.target.value,
+                          })
+                        }
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                <strong>Strict Skills-Only Mode:</strong> Only safe transferable
+                skills inside your Skills section are updated. Experience
+                bullets, job titles, dates, degrees, and original layout remain
+                untouched.
+              </p>
             </div>
           )}
-
-          <textarea
-            rows={8}
-            value={baseResumeMeta?.text ?? ""}
-            onChange={(e) => handleManualTextEdit(e.target.value)}
-            placeholder="Upload your .pdf, .docx, or .txt resume above (or paste base resume text here). Stored only in your browser."
-            className="mt-3 w-full rounded-xl border border-slate-300 bg-slate-50/70 p-3 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
-          />
-
-          <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
-            <strong>Format Preservation:</strong> Uploading{" "}
-            <code className="font-mono">.docx</code> preserves your exact Word
-            layout &amp; styles via XML patching;{" "}
-            <code className="font-mono">.pdf</code> /{" "}
-            <code className="font-mono">.txt</code> outputs a clean ATS{" "}
-            <code className="font-mono">.pdf</code> keeping all original dates,
-            degrees, and sections intact.
-          </p>
         </div>
 
         {/* Auto-Synced Target Companies from Contact Manager */}
@@ -607,8 +819,7 @@ export default function ResumeTailorPanel({
             {targetContacts.length === 0 ? (
               <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
                 Select or check one or more rows in the{" "}
-                <strong>Contacts</strong> tab to auto-load target companies,
-                roles, and categories.
+                <strong>Contacts</strong> tab to auto-load target companies.
               </p>
             ) : (
               targetContacts.map((c) => {
@@ -625,8 +836,8 @@ export default function ResumeTailorPanel({
                         {c.companyName}
                       </p>
                       <p className="truncate text-[11px] text-slate-500">
-                        {c.role || "Auto-inferred role"} ·{" "}
-                        {c.category || "Auto-inferred domain"}
+                        {c.role || userProfile?.defaultRole || "Domain-aligned"}{" "}
+                        · {c.category || "Auto-inferred domain"}
                         {c.hrEmail ? ` · ${maskEmail(c.hrEmail)}` : ""}
                       </p>
                     </div>
@@ -674,8 +885,8 @@ export default function ResumeTailorPanel({
                 />
               </div>
               <p className="mt-1.5 text-[10px] text-indigo-700">
-                Each company saves immediately to IndexedDB as soon as it
-                completes (45s timeout per company).
+                Each company saves immediately to your Gmail-scoped storage as
+                soon as it completes (45s timeout).
               </p>
             </div>
           )}
@@ -762,7 +973,7 @@ export default function ResumeTailorPanel({
             ) : (
               <>
                 <Sparkles className="h-4 w-4 text-emerald-400" />
-                Auto-Generate Tailored Resume
+                Auto-Generate Skills-Tailored Resume
                 {targetContacts.length === 1
                   ? ""
                   : `s (${targetContacts.length})`}
@@ -781,8 +992,15 @@ export default function ResumeTailorPanel({
                 Saved Company-Specific Resumes ({tailoredResumes.length})
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Each file saves immediately to IndexedDB as soon as it finishes
-                and auto-attaches in Email &amp; Send.
+                Stored privately for{" "}
+                <span className="font-mono font-medium text-slate-700">
+                  {activeGmailEmail || "this browser"}
+                </span>{" "}
+                as{" "}
+                <code className="font-mono text-[11px]">
+                  firstname_lastname_company_resume.{baseResumeMeta?.format === "docx" ? "docx" : "pdf"}
+                </code>
+                .
               </p>
             </div>
 
@@ -812,19 +1030,24 @@ export default function ResumeTailorPanel({
                 No Tailored Resumes Generated Yet
               </h3>
               <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
-                Upload your <code className="font-mono">.pdf</code> or{" "}
-                <code className="font-mono">.docx</code> resume on the left,
-                pick one or more companies from your Contacts table, and click{" "}
-                <strong>Auto-Generate Tailored Resumes</strong>. Each file
-                appears here immediately upon completion as{" "}
-                <code className="font-mono">&lt;CompanyName&gt;_Resume.pdf</code>{" "}
-                / <code className="font-mono">.docx</code>.
+                Upload your base resume once on the left, select target
+                companies in Contacts, and click{" "}
+                <strong>Auto-Generate Skills-Tailored Resumes</strong>. Each
+                file saves immediately as{" "}
+                <code className="font-mono">
+                  firstname_lastname_companyname_resume.pdf
+                </code>{" "}
+                (or <code className="font-mono">.docx</code>) and auto-attaches
+                in Email &amp; Send.
               </p>
             </div>
           ) : (
             <div className="mt-4 space-y-3">
               {tailoredResumes.map((item) => {
                 const isExpanded = expandedId === item.id;
+                const safeSkills = item.result.safeSkillsAdded ?? [];
+                const updatedSkills = item.result.updatedSkillsSection ?? [];
+
                 return (
                   <div
                     key={item.id}
@@ -837,7 +1060,7 @@ export default function ResumeTailorPanel({
                             <CheckCircle2 className="h-3 w-3 text-emerald-600" />
                             Saved
                           </span>
-                          <span className="font-mono text-xs font-bold text-slate-950">
+                          <span className="break-all font-mono text-xs font-bold text-slate-950">
                             {item.fileName}
                           </span>
                           <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-indigo-800">
@@ -889,13 +1112,13 @@ export default function ResumeTailorPanel({
                       </div>
                     </div>
 
-                    {/* Safe Transferable Skills Added / Highlighted */}
-                    {item.result.safeSkillsToAdd.length > 0 && (
+                    {/* Safe Transferable Skills Added (Skills Section Only) */}
+                    {safeSkills.length > 0 && (
                       <div className="mt-3 flex flex-wrap items-center gap-1.5">
                         <span className="text-[11px] font-semibold text-slate-500">
-                          Safe Skills Added:
+                          Skills Added:
                         </span>
-                        {item.result.safeSkillsToAdd.map((skill) => (
+                        {safeSkills.map((skill) => (
                           <span
                             key={skill}
                             className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-900"
@@ -906,7 +1129,7 @@ export default function ResumeTailorPanel({
                       </div>
                     )}
 
-                    {/* Expand / Collapse Full Suggestions */}
+                    {/* Expand / Collapse Skills Details */}
                     <div className="mt-3 flex items-center justify-between border-t border-slate-200/70 pt-2.5">
                       <button
                         type="button"
@@ -918,12 +1141,12 @@ export default function ResumeTailorPanel({
                         {isExpanded ? (
                           <>
                             <ChevronUp className="h-3.5 w-3.5" />
-                            Hide Details
+                            Hide Skills Diff
                           </>
                         ) : (
                           <>
                             <ChevronDown className="h-3.5 w-3.5" />
-                            Inspect Headline, Bullets &amp; Keyword Checklist
+                            Inspect Updated Skills Section &amp; Rationale
                           </>
                         )}
                       </button>
@@ -941,7 +1164,7 @@ export default function ResumeTailorPanel({
                         ) : (
                           <>
                             <Copy className="h-3 w-3" />
-                            Copy Notes
+                            Copy Skills
                           </>
                         )}
                       </button>
@@ -951,51 +1174,30 @@ export default function ResumeTailorPanel({
                       <div className="mt-3 space-y-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs">
                         <div>
                           <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
-                            Headline / Summary Alignment
-                          </p>
-                          <p className="mt-1 text-slate-800">
-                            {item.result.suggestedHeadline}
-                          </p>
-                        </div>
-
-                        <div>
-                          <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
-                            Fact-Preserving Bullet Refinements
-                          </p>
-                          <ul className="mt-1.5 space-y-1.5 text-slate-700">
-                            {item.result.rewrittenBullets.map((b, idx) => (
-                              <li key={idx} className="leading-relaxed">
-                                <span className="font-semibold text-slate-900">
-                                  [{b.originalFocus}]
-                                </span>{" "}
-                                {b.tailoredBullet}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-
-                        <div>
-                          <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
-                            Keyword Checklist
+                            Updated Skills Section (All Other Sections Unchanged)
                           </p>
                           <div className="mt-1.5 flex flex-wrap gap-1.5">
-                            {item.result.keywordGapChecklist.map((k, idx) => (
+                            {updatedSkills.map((s) => (
                               <span
-                                key={idx}
-                                title={k.action}
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                  k.status === "present"
-                                    ? "bg-emerald-100 text-emerald-800"
-                                    : k.status === "partial"
-                                      ? "bg-amber-100 text-amber-800"
-                                      : "bg-rose-100 text-rose-800"
-                                }`}
+                                key={s}
+                                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-800"
                               >
-                                {k.keyword} ({k.status})
+                                {s}
                               </span>
                             ))}
                           </div>
                         </div>
+
+                        {item.result.skillsRationale && (
+                          <div>
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
+                              Domain Alignment Rationale
+                            </p>
+                            <p className="mt-1 leading-relaxed text-slate-700">
+                              {item.result.skillsRationale}
+                            </p>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
