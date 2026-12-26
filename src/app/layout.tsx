@@ -18,11 +18,7 @@ export const metadata: Metadata = {
   metadataBase: new URL("https://ranjeetxop.in"),
   title: "HR Outreach Workspace",
   description:
-    "Private HR outreach tracker, AI resume tailoring, and email workspace.",
-  robots: {
-    index: false,
-    follow: false,
-  },
+    "HR outreach contact tracker, format-preserving AI resume tailoring, and Gmail outreach workspace.",
 };
 
 export default function RootLayout({

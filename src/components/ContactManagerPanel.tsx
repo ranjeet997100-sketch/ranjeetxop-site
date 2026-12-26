@@ -1,15 +1,18 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useMemo, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
   Download,
+  FileCheck2,
   FileSpreadsheet,
   Filter,
+  Loader2,
   Mail,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Sparkles,
@@ -30,6 +33,7 @@ import {
   DEFAULT_CATEGORIES,
   HrContact,
   ImportedSummaryMetrics,
+  SavedTailoredResumeMeta,
 } from "@/lib/types";
 
 interface ContactManagerPanelProps {
@@ -39,10 +43,18 @@ interface ContactManagerPanelProps {
   setImportedSummary: React.Dispatch<
     React.SetStateAction<ImportedSummaryMetrics | null>
   >;
+  loadingDefaultData: boolean;
+  defaultDataError: string | null;
+  onReloadPreloaded: () => Promise<void>;
   selectedContactId: string | null;
+  checkedContactIds: string[];
+  setCheckedContactIds: React.Dispatch<React.SetStateAction<string[]>>;
+  onFilteredContactsChange: (filtered: HrContact[]) => void;
+  tailoredResumes: SavedTailoredResumeMeta[];
   onSelectContact: (contact: HrContact) => void;
   onComposeContact: (contact: HrContact) => void;
   onTailorForContact: (contact: HrContact) => void;
+  onOpenBatchTailor: () => void;
 }
 
 export default function ContactManagerPanel({
@@ -50,16 +62,27 @@ export default function ContactManagerPanel({
   setContacts,
   importedSummary,
   setImportedSummary,
+  loadingDefaultData,
+  defaultDataError,
+  onReloadPreloaded,
   selectedContactId,
+  checkedContactIds,
+  setCheckedContactIds,
+  onFilteredContactsChange,
+  tailoredResumes,
   onSelectContact,
   onComposeContact,
   onTailorForContact,
+  onOpenBatchTailor,
 }: ContactManagerPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadMode, setUploadMode] = useState<"replace" | "append">("replace");
   const [search, setSearch] = useState("");
   const [locationFilter, setLocationFilter] = useState<string>("ALL");
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
-  const [statusFilter, setStatusFilter] = useState<ContactStatus | "ALL" | "DUPLICATES">("ALL");
+  const [statusFilter, setStatusFilter] = useState<
+    ContactStatus | "ALL" | "DUPLICATES"
+  >("ALL");
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -77,7 +100,20 @@ export default function ContactManagerPanel({
     [contacts]
   );
 
-  // Dynamic filter chip lists
+  const tailoredCompanyKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of tailoredResumes) {
+      if (r.contactId) set.add(`id:${r.contactId}`);
+      if (r.companyName) set.add(`co:${r.companyName.trim().toLowerCase()}`);
+    }
+    return set;
+  }, [tailoredResumes]);
+
+  const checkedSet = useMemo(
+    () => new Set(checkedContactIds),
+    [checkedContactIds]
+  );
+
   const uniqueLocations = useMemo(() => {
     const set = new Set<string>();
     for (const c of contacts) {
@@ -128,6 +164,36 @@ export default function ContactManagerPanel({
     duplicateEmails,
   ]);
 
+  useEffect(() => {
+    onFilteredContactsChange(filteredContacts);
+  }, [filteredContacts, onFilteredContactsChange]);
+
+  const allFilteredChecked =
+    filteredContacts.length > 0 &&
+    filteredContacts.every((c) => checkedSet.has(c.id));
+
+  function toggleAllFiltered() {
+    if (allFilteredChecked) {
+      const filteredIds = new Set(filteredContacts.map((c) => c.id));
+      setCheckedContactIds((prev) => prev.filter((id) => !filteredIds.has(id)));
+    } else {
+      const merged = new Set(checkedContactIds);
+      for (const c of filteredContacts) merged.add(c.id);
+      setCheckedContactIds(Array.from(merged));
+    }
+  }
+
+  function toggleRowChecked(id: string) {
+    setCheckedContactIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  function triggerUpload(mode: "replace" | "append") {
+    setUploadMode(mode);
+    fileInputRef.current?.click();
+  }
+
   async function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -137,18 +203,30 @@ export default function ContactManagerPanel({
 
     try {
       const parsed = await parseContactsFile(file);
-      setContacts(parsed.contacts);
-      setImportedSummary(parsed.summary);
-      setLocationFilter("ALL");
-      setCategoryFilter("ALL");
-      setStatusFilter("ALL");
-
-      const first = parsed.contacts[0];
-      if (first) onSelectContact(first);
-
-      setImportNotice(
-        `Imported ${parsed.contacts.length} contact${parsed.contacts.length === 1 ? "" : "s"} from sheet "${parsed.sourceSheetName}" (${file.name}).`
-      );
+      if (uploadMode === "append") {
+        setContacts((prev) => {
+          const combined = [...prev, ...parsed.contacts].map((c, idx) => ({
+            ...c,
+            sNo: idx + 1,
+          }));
+          return combined;
+        });
+        setImportNotice(
+          `Appended ${parsed.contacts.length} contact${parsed.contacts.length === 1 ? "" : "s"} from "${file.name}".`
+        );
+      } else {
+        setContacts(parsed.contacts);
+        setImportedSummary(parsed.summary);
+        setCheckedContactIds([]);
+        setLocationFilter("ALL");
+        setCategoryFilter("ALL");
+        setStatusFilter("ALL");
+        const first = parsed.contacts[0];
+        if (first) onSelectContact(first);
+        setImportNotice(
+          `Imported ${parsed.contacts.length} contact${parsed.contacts.length === 1 ? "" : "s"} from sheet "${parsed.sourceSheetName}" (${file.name}).`
+        );
+      }
     } catch (err) {
       setImportError(
         err instanceof Error ? err.message : "Failed to parse uploaded file."
@@ -174,6 +252,7 @@ export default function ContactManagerPanel({
         .filter((c) => c.id !== id)
         .map((c, idx) => ({ ...c, sNo: idx + 1 }))
     );
+    setCheckedContactIds((prev) => prev.filter((x) => x !== id));
   }
 
   function handleDeduplicate() {
@@ -248,11 +327,11 @@ export default function ContactManagerPanel({
           <p className="mt-1.5 font-mono text-2xl font-bold text-slate-950 tabular-nums">
             {displayUniqueEmails}
           </p>
-          {importedSummary?.totalUniqueEmails !== undefined && (
-            <p className="mt-0.5 text-[11px] text-slate-500">
-              Summary sheet: {importedSummary.totalUniqueEmails}
-            </p>
-          )}
+          <p className="mt-0.5 text-[11px] text-slate-500">
+            {importedSummary?.totalUniqueEmails !== undefined
+              ? `Summary sheet: ${importedSummary.totalUniqueEmails}`
+              : "Computed from Sent HR Contacts"}
+          </p>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -285,6 +364,19 @@ export default function ContactManagerPanel({
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
+            <span>Tailored Resumes</span>
+            <FileCheck2 className="h-3.5 w-3.5 text-indigo-500" />
+          </div>
+          <p className="mt-1.5 font-mono text-2xl font-bold text-indigo-700 tabular-nums">
+            {tailoredResumes.length}
+          </p>
+          <p className="mt-0.5 text-[11px] text-slate-500">
+            Saved locally &amp; auto-attached
+          </p>
+        </div>
+
+        <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs sm:col-span-1">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
             <span>Duplicate Emails</span>
             <AlertTriangle
               className={`h-3.5 w-3.5 ${
@@ -304,22 +396,7 @@ export default function ContactManagerPanel({
             {metrics.duplicateEmailCount}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500">
-            {metrics.duplicateRowCount > 0
-              ? `${metrics.duplicateRowCount} matching rows`
-              : "All emails unique"}
-          </p>
-        </div>
-
-        <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs sm:col-span-1">
-          <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Total Rows</span>
-            <FileSpreadsheet className="h-3.5 w-3.5 text-slate-400" />
-          </div>
-          <p className="mt-1.5 font-mono text-2xl font-bold text-slate-950 tabular-nums">
-            {metrics.totalRows}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500">
-            Showing {filteredContacts.length} filtered
+            Showing {filteredContacts.length} of {metrics.totalRows}
           </p>
         </div>
       </div>
@@ -360,11 +437,20 @@ export default function ContactManagerPanel({
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => triggerUpload("replace")}
               className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-slate-800"
             >
               <Upload className="h-3.5 w-3.5 text-emerald-400" />
-              Import .xlsx / .csv
+              Upload Custom Excel
+            </button>
+
+            <button
+              type="button"
+              onClick={() => triggerUpload("append")}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Append Excel
             </button>
 
             <button
@@ -381,10 +467,23 @@ export default function ContactManagerPanel({
             <button
               type="button"
               onClick={() => setShowAddForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50"
             >
               <Plus className="h-3.5 w-3.5" />
               Add Row
+            </button>
+
+            <button
+              type="button"
+              disabled={loadingDefaultData}
+              onClick={onReloadPreloaded}
+              title="Reload pre-loaded sent_job_applications_hr_contacts.xlsx"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingDefaultData ? "animate-spin" : ""}`}
+              />
+              Default List
             </button>
 
             {metrics.duplicateEmailCount > 0 && (
@@ -400,6 +499,34 @@ export default function ContactManagerPanel({
           </div>
         </div>
 
+        {/* Batch Selection Action Strip */}
+        {checkedContactIds.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs">
+            <span className="font-semibold text-indigo-950">
+              {checkedContactIds.length} contact
+              {checkedContactIds.length === 1 ? "" : "s"} selected for batch
+              resume tailoring
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenBatchTailor}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Auto-Tailor Resumes ({checkedContactIds.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setCheckedContactIds([])}
+                className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Notices */}
         {importNotice && (
           <div className="mt-3 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-medium text-emerald-900">
@@ -414,16 +541,18 @@ export default function ContactManagerPanel({
           </div>
         )}
 
-        {importError && (
+        {(importError || defaultDataError) && (
           <div className="mt-3 flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-900">
-            <span>{importError}</span>
-            <button
-              type="button"
-              onClick={() => setImportError(null)}
-              className="text-rose-700 hover:text-rose-950"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <span>{importError || defaultDataError}</span>
+            {importError && (
+              <button
+                type="button"
+                onClick={() => setImportError(null)}
+                className="text-rose-700 hover:text-rose-950"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
 
@@ -562,7 +691,9 @@ export default function ContactManagerPanel({
                   onChange={(e) => setLocationFilter(e.target.value)}
                   className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-700"
                 >
-                  <option value="ALL">More locations ({uniqueLocations.length})...</option>
+                  <option value="ALL">
+                    More locations ({uniqueLocations.length})...
+                  </option>
                   {uniqueLocations.map((loc) => (
                     <option key={loc} value={loc}>
                       {loc}
@@ -613,65 +744,84 @@ export default function ContactManagerPanel({
 
       {/* Contacts Data Table */}
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
-        {contacts.length === 0 ? (
+        {loadingDefaultData && contacts.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+            <Loader2 className="h-7 w-7 animate-spin text-slate-600" />
+            <p className="mt-3 text-sm font-medium text-slate-700">
+              Loading pre-loaded HR contacts spreadsheet...
+            </p>
+          </div>
+        ) : contacts.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
               <FileSpreadsheet className="h-6 w-6" />
             </span>
             <h3 className="mt-4 text-base font-bold text-slate-900">
-              No HR Contacts Loaded Yet
+              No HR Contacts Loaded
             </h3>
             <p className="mt-1.5 max-w-md text-sm text-slate-500">
-              Upload{" "}
+              Reload the pre-loaded{" "}
               <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800">
                 sent_job_applications_hr_contacts.xlsx
               </code>{" "}
-              (or any <code className="font-mono text-xs">.csv</code>) with sheet{" "}
-              <strong>Sent HR Contacts</strong> (<code>S.No.</code>,{" "}
-              <code>Company Name</code>, <code>HR Email</code>,{" "}
-              <code>Corporate Office Location</code>). The{" "}
-              <strong>Summary</strong> sheet is read automatically for metrics.
+              dataset or upload your own <code className="font-mono text-xs">.xlsx</code> /{" "}
+              <code className="font-mono text-xs">.csv</code> file.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2.5">
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={onReloadPreloaded}
                 className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
               >
-                <Upload className="h-4 w-4 text-emerald-400" />
-                Upload Excel / CSV
+                <RefreshCw className="h-4 w-4 text-emerald-400" />
+                Load Pre-loaded Contacts
               </button>
               <button
                 type="button"
-                onClick={() => setShowAddForm(true)}
+                onClick={() => triggerUpload("replace")}
                 className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
               >
-                <Plus className="h-4 w-4" />
-                Add First Contact Manually
+                <Upload className="h-4 w-4" />
+                Upload Custom Excel
               </button>
             </div>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[1020px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  <th className="px-3 py-3 w-14">S.No.</th>
+                  <th className="w-10 px-3 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all filtered contacts"
+                      checked={allFilteredChecked}
+                      onChange={toggleAllFiltered}
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-slate-950 focus:ring-slate-900"
+                    />
+                  </th>
+                  <th className="w-14 px-2 py-3">S.No.</th>
                   <th className="px-3 py-3">Company Name</th>
                   <th className="px-3 py-3">HR Email</th>
                   <th className="px-3 py-3">Corporate Office Location</th>
-                  <th className="px-3 py-3 w-44">Role</th>
-                  <th className="px-3 py-3 w-40">Category</th>
-                  <th className="px-3 py-3 w-32">Status</th>
-                  <th className="px-3 py-3 w-36 text-right">Actions</th>
+                  <th className="w-40 px-3 py-3">Role</th>
+                  <th className="w-36 px-3 py-3">Category</th>
+                  <th className="w-32 px-3 py-3">Status</th>
+                  <th className="w-36 px-3 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredContacts.map((contact) => {
                   const isSelected = contact.id === selectedContactId;
+                  const isChecked = checkedSet.has(contact.id);
                   const isDuplicate = duplicateEmails.has(
                     normalizeEmail(contact.hrEmail)
                   );
+                  const hasTailoredResume =
+                    tailoredCompanyKeys.has(`id:${contact.id}`) ||
+                    tailoredCompanyKeys.has(
+                      `co:${contact.companyName.trim().toLowerCase()}`
+                    );
 
                   return (
                     <tr
@@ -680,18 +830,41 @@ export default function ContactManagerPanel({
                       className={`cursor-pointer transition-colors ${
                         isSelected
                           ? "bg-indigo-50/60"
-                          : "hover:bg-slate-50/90"
+                          : isChecked
+                            ? "bg-slate-50"
+                            : "hover:bg-slate-50/90"
                       }`}
                     >
-                      <td className="px-3 py-2.5 font-mono text-slate-500 tabular-nums">
+                      <td
+                        className="px-3 py-2.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${contact.companyName}`}
+                          checked={isChecked}
+                          onChange={() => toggleRowChecked(contact.id)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-slate-950 focus:ring-slate-900"
+                        />
+                      </td>
+                      <td className="px-2 py-2.5 font-mono text-slate-500 tabular-nums">
                         {contact.sNo}
                       </td>
                       <td className="px-3 py-2.5 font-semibold text-slate-900">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {isSelected && (
                             <span className="h-2 w-2 shrink-0 rounded-full bg-indigo-600" />
                           )}
                           <span>{contact.companyName || "—"}</span>
+                          {hasTailoredResume && (
+                            <span
+                              title="Tailored resume saved & ready to auto-attach"
+                              className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+                            >
+                              <FileCheck2 className="h-2.5 w-2.5" />
+                              Resume
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-3 py-2.5">
@@ -808,7 +981,7 @@ export default function ContactManagerPanel({
                 {filteredContacts.length === 0 && (
                   <tr>
                     <td
-                      colSpan={8}
+                      colSpan={9}
                       className="px-4 py-10 text-center text-sm text-slate-500"
                     >
                       No contacts match the active search or filter chips.

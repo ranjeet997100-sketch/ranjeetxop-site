@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireApiAuth } from "@/lib/auth";
 import {
   extractJsonFromModelText,
   GEMINI_MODEL,
@@ -12,23 +11,35 @@ export const runtime = "nodejs";
 interface TailorResumeRequest {
   resumeText?: string;
   companyName?: string;
-  targetRole?: string;
-  jobDescription?: string;
+  role?: string;
+  category?: string;
+  corporateOfficeLocation?: string;
 }
 
 const TAILOR_RESPONSE_SCHEMA = {
   type: "object",
   properties: {
+    domainFocus: {
+      type: "string",
+      description:
+        "Short label identifying the inferred domain/function of the target company (e.g., FinTech Operations & KYC, Equity Research & Valuation, Banking Operations & Documentation).",
+    },
     suggestedHeadline: {
       type: "string",
       description:
-        "A concise, ATS-friendly headline or 2-3 sentence professional summary tweak grounded strictly in the candidate's actual resume.",
+        "A concise, ATS-friendly 1-2 line headline or summary alignment grounded strictly in the candidate's actual resume.",
+    },
+    safeSkillsToAdd: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "4 to 8 safe, transferable, ATS-relevant skills aligned to this company's domain (e.g., KYC Documentation, Reconciliation, Financial Modeling, Excel Reporting, FinTech Operations) that fit naturally with the candidate's existing background without fabricating specialized certifications or work history.",
     },
     targetedSkills: {
       type: "array",
       items: { type: "string" },
       description:
-        "Skills already present or directly supported by the resume, reordered and prioritized for the target JD.",
+        "Skills already present or directly supported by the resume, reordered and prioritized for this target company.",
     },
     rewrittenBullets: {
       type: "array",
@@ -37,16 +48,18 @@ const TAILOR_RESPONSE_SCHEMA = {
         properties: {
           originalFocus: {
             type: "string",
-            description: "Short label of the original resume section or bullet being refined.",
+            description:
+              "Short label of the original resume section or bullet being subtly highlighted.",
           },
           tailoredBullet: {
             type: "string",
             description:
-              "ATS-optimized rewritten bullet point preserving factual accuracy with zero fabricated metrics, roles, or tools.",
+              "Truthful, ATS-aligned bullet phrasing preserving all original employers, dates, degrees, and facts with zero fabricated metrics.",
           },
           jdAlignment: {
             type: "string",
-            description: "Brief note explaining which JD requirement or keyword this addresses.",
+            description:
+              "Brief note explaining why this phrasing resonates with the target company's domain.",
           },
         },
         required: ["originalFocus", "tailoredBullet", "jdAlignment"],
@@ -65,7 +78,7 @@ const TAILOR_RESPONSE_SCHEMA = {
           action: {
             type: "string",
             description:
-              "Concrete, truthful guidance on how to surface or address this keyword without fabricating experience.",
+              "Truthful note on how this keyword connects to the resume without fabricating experience.",
           },
         },
         required: ["keyword", "status", "action"],
@@ -74,11 +87,13 @@ const TAILOR_RESPONSE_SCHEMA = {
     outreachHighlights: {
       type: "string",
       description:
-        "2-3 short, truthful talking points derived strictly from the resume that connect well to this company and JD, ready to feed into an HR outreach email.",
+        "2-3 concise, factual talking points derived strictly from the resume connecting the candidate to this company and role, ready to feed directly into the HR email generator.",
     },
   },
   required: [
+    "domainFocus",
     "suggestedHeadline",
+    "safeSkillsToAdd",
     "targetedSkills",
     "rewrittenBullets",
     "keywordGapChecklist",
@@ -87,29 +102,24 @@ const TAILOR_RESPONSE_SCHEMA = {
 };
 
 export async function POST(req: NextRequest) {
-  const authError = await requireApiAuth();
-  if (authError) return authError;
-
   try {
     const body = (await req.json()) as TailorResumeRequest;
     const resumeText = body.resumeText?.trim() ?? "";
     const companyName = body.companyName?.trim() ?? "";
-    const targetRole = body.targetRole?.trim() ?? "";
-    const jobDescription = body.jobDescription?.trim() ?? "";
+    const role = body.role?.trim() ?? "";
+    const category = body.category?.trim() ?? "";
+    const location = body.corporateOfficeLocation?.trim() ?? "";
 
     if (!resumeText) {
       return NextResponse.json(
-        { error: "Please paste or upload your base resume text first." },
+        { error: "Please upload or paste your base resume first." },
         { status: 400 }
       );
     }
 
-    if (!jobDescription && !companyName) {
+    if (!companyName) {
       return NextResponse.json(
-        {
-          error:
-            "Please provide a target Company Name or Job Description snippet.",
-        },
+        { error: "Please select at least one company from the Contact Manager." },
         { status: 400 }
       );
     }
@@ -117,23 +127,25 @@ export async function POST(req: NextRequest) {
     const ai = getGeminiClient();
 
     const prompt = [
-      `Target Company: ${companyName || "Not specified"}`,
-      `Target Role: ${targetRole || "Not specified"}`,
-      "",
-      "=== JOB DESCRIPTION / ROLE NOTES ===",
-      jobDescription || "General alignment for the target company and role.",
+      `Target Company: ${companyName}`,
+      `Target Role: ${role || "Infer best-fit entry/analyst role based on resume + company domain"}`,
+      `Company Category / Sector: ${category || "Infer from company name"}`,
+      location ? `Corporate Office Location: ${location}` : "",
       "",
       "=== CANDIDATE BASE RESUME ===",
       resumeText.slice(0, 24000),
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     const interaction = await ai.interactions.create({
       model: GEMINI_MODEL,
       store: false,
       system_instruction: [
-        "You are an expert ATS resume editor and career strategist.",
-        "CRITICAL FACTUALITY RULE: Preserve the candidate's original structure, chronology, credentials, employers, and facts strictly. NEVER invent or fabricate companies, titles, degrees, certifications, tools, or numerical metrics that are not present in the base resume.",
-        "Your job is to reorder, sharpen wording, surface transferable phrasing aligned with JD keywords, and transparently flag missing keywords in the keywordGapChecklist instead of fabricating them.",
+        "You are an expert ATS resume specialist performing conservative, format-preserving resume tailoring.",
+        "STRICT NON-FABRICATION RULE: ONLY add or highlight safe, transferable skills relevant to the target company's domain/category (such as KYC, documentation, reconciliation, Excel, FinTech ops, equity research, client onboarding, financial analysis, regulatory compliance, MIS reporting) when they align with the candidate's real background.",
+        "NEVER fabricate employers, job titles, internships, dates, degrees, certifications, or numerical metrics. NEVER alter the candidate's original resume structure or chronology.",
+        "Keep rewrittenBullets to 3-4 concise, factual refinements and safeSkillsToAdd to 4-8 crisp comma-ready skill phrases.",
         "Return clean JSON matching the requested schema.",
       ].join(" "),
       input: prompt,

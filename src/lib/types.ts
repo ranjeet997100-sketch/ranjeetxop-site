@@ -2,6 +2,8 @@ export type ContactStatus = "Draft" | "Sending" | "Sent" | "Failed";
 
 export type EmailTone = "Formal" | "Concise" | "Follow-up";
 
+export type BaseResumeFormat = "pdf" | "docx" | "txt";
+
 export interface HrContact {
   id: string;
   sNo: number;
@@ -34,16 +36,46 @@ export interface KeywordGapItem {
 }
 
 export interface TailoredResumeResult {
+  domainFocus: string;
   suggestedHeadline: string;
+  safeSkillsToAdd: string[];
   targetedSkills: string[];
   rewrittenBullets: RewrittenBullet[];
   keywordGapChecklist: KeywordGapItem[];
   outreachHighlights: string;
 }
 
+export interface StoredBaseResumeMeta {
+  fileName: string;
+  format: BaseResumeFormat;
+  mimeType: string;
+  text: string;
+  uploadedAt: string;
+  sizeBytes: number;
+}
+
+export interface SavedTailoredResumeMeta {
+  id: string;
+  contactId: string;
+  companyName: string;
+  fileName: string;
+  format: "pdf" | "docx";
+  mimeType: string;
+  role: string;
+  category: string;
+  generatedAt: string;
+  sizeBytes: number;
+  result: TailoredResumeResult;
+}
+
 export interface GeneratedEmailResult {
   subject: string;
   body: string;
+}
+
+export interface GmailCredentials {
+  email: string;
+  appPassword: string;
 }
 
 export const DEFAULT_CATEGORIES = [

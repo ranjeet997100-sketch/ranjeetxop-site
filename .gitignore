@@ -34,9 +34,10 @@ yarn-error.log*
 .env.*
 !.env.example
 
-# Local HR contact spreadsheets (never push to GitHub)
+# Ignore local HR contact spreadsheets except the pre-loaded public dataset
 *.xlsx
 *.xls
+!public/data/sent_job_applications_hr_contacts.xlsx
 
 # Vercel
 .vercel

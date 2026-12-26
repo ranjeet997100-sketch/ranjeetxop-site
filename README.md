@@ -1,18 +1,17 @@
 # HR Outreach Workspace (`ranjeetxop.in`)
 
-A private, PIN-protected Next.js (App Router) + TypeScript + Tailwind CSS web application for managing HR outreach spreadsheets, tailoring resumes with Gemini (`@google/genai`), generating tailored HR emails, and sending applications with PDF attachments via Gmail SMTP on Vercel Hobby.
+A public-ready Next.js (App Router) + TypeScript + Tailwind CSS web application for managing HR outreach spreadsheets, auto-generating format-preserving company-specific tailored resumes with Gemini (`@google/genai`), drafting HR outreach emails, and sending directly from each user's own Gmail account on Vercel Hobby.
 
 ## Key Features
 
-- **PIN Passcode Gate (`/`)**: Protects both the workspace UI and all `/api/*` endpoints using an HTTP-only HMAC-signed session cookie verified against `ADMIN_ACCESS_PIN`.
-- **Excel Contact Manager**: Imports `sent_job_applications_hr_contacts.xlsx` (Sheet 1: `Sent HR Contacts` with `S.No.`, `Company Name`, `HR Email`, `Corporate Office Location`; Sheet 2: `Summary` metrics), detects duplicate emails case-insensitively, supports search, location/category/status filter chips, inline `Role` and `Category` editing, and exports updated `.xlsx` trackers in the exact same 2-sheet schema.
-- **Gemini Resume Tailoring (`/api/tailor-resume`)**: Accepts pasted or `.txt`/`.docx` resume text plus a JD snippet and generates ATS-friendly headline tweaks, prioritized skills, fact-preserving rewritten bullets, and a keyword gap checklist without fabricating experience.
-- **Gemini HR Email Generator (`/api/generate-email`)**: Drafts `Formal`, `Concise`, or `Follow-up` HR emails using selected contact details and tailored resume notes with live Subject + Body editing.
-- **Gmail SMTP Sender (`/api/send-email`)**: Sends emails with optional per-company PDF resume attachments (up to 4 MB) via `nodemailer` and updates live status (`Draft`, `Sending`, `Sent`, `Failed`) with timestamps.
+- **Open Public Workspace (`/`)**: Immediately opens the HR Outreach Workspace with pre-loaded HR contacts from `public/data/sent_job_applications_hr_contacts.xlsx` (Sheet 1: `Sent HR Contacts`; Sheet 2: `Summary` metrics). Users can also upload custom `.xlsx`/`.csv` lists (replace or append) and export updated spreadsheets.
+- **PDF, DOCX & TXT Resume Parsing (`/api/parse-resume`)**: Extracts text server-side from `.pdf` (via `unpdf`), `.docx` (via `mammoth`), and `.txt` files.
+- **Auto-Generate Format-Preserving Company Resumes (`/api/tailor-resume`)**: Automatically pulls target `Company Name`, `Role`, and `Category` from selected contact row(s) or all filtered contacts, highlights only safe transferable skills without fabricating experience or changing dates/degrees, saves `<CompanyName>_Resume.docx` / `<CompanyName>_Resume.pdf` in browser IndexedDB (with individual download and `.zip` batch export via `jszip`), and auto-attaches matching company resumes in the Email Composer.
+- **Per-User Gmail Connection (`/api/verify-gmail` & `/api/send-email`)**: Each user can connect their own Gmail address and 16-character Google App Password (stored strictly in browser `sessionStorage` and sent over HTTPS—never stored in a shared database or logged), verify via `nodemailer` `transporter.verify()`, and send emails with auto-attached tailored resumes. Server env vars (`GMAIL_USER`, `GMAIL_APP_PASSWORD`) act strictly as an optional fallback.
 
 ## Environment Variables
 
-Copy `.env.example` to `.env.local` for local development and set the same variables in Vercel Project Settings → Environment Variables:
+Copy `.env.example` to `.env.local` and configure in Vercel Project Settings → Environment Variables:
 
 ```env
 GEMINI_API_KEY=
@@ -21,23 +20,18 @@ GMAIL_APP_PASSWORD=
 ADMIN_ACCESS_PIN=
 ```
 
-## Local Development
+## Local Development & Verification
 
 ```bash
 npm install
-npm run dev
-```
-
-## Production Build
-
-```bash
 npx tsc --noEmit
 npm run build
+npm run dev
 ```
 
 ## Vercel Hobby Deployment
 
-1. Push this repository to GitHub (`.env*` and `*.xlsx` are excluded by `.gitignore`).
-2. Import the repository into Vercel (do **not** enable static export; Next.js server API routes are required).
-3. Configure `GEMINI_API_KEY`, `GMAIL_USER`, `GMAIL_APP_PASSWORD`, and `ADMIN_ACCESS_PIN` in Vercel Environment Variables.
+1. Push to GitHub (`public/data/sent_job_applications_hr_contacts.xlsx` is tracked via `.gitignore` exception while other `*.xlsx` files and `.env*` remain ignored).
+2. Import into Vercel (do **not** set `output: 'export'`; server API routes are required).
+3. Set `GEMINI_API_KEY` (and optional fallback `GMAIL_USER` / `GMAIL_APP_PASSWORD`) in Vercel Environment Variables.
 4. Attach `ranjeetxop.in` under Project Settings → Domains.

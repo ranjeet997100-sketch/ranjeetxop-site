@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireApiAuth } from "@/lib/auth";
 import {
   extractJsonFromModelText,
   GEMINI_MODEL,
@@ -39,9 +38,6 @@ const EMAIL_RESPONSE_SCHEMA = {
 };
 
 export async function POST(req: NextRequest) {
-  const authError = await requireApiAuth();
-  if (authError) return authError;
-
   try {
     const body = (await req.json()) as GenerateEmailRequest;
     const companyName = body.companyName?.trim() ?? "";
@@ -83,10 +79,10 @@ export async function POST(req: NextRequest) {
       senderName ? `Sender Sign-off Name: ${senderName}` : "",
       "",
       tailoredNotes
-        ? `=== TAILORED RESUME / JD HIGHLIGHTS ===\n${tailoredNotes.slice(0, 6000)}`
+        ? `=== TAILORED RESUME HIGHLIGHTS ===\n${tailoredNotes.slice(0, 6000)}`
         : "",
       resumeSummary
-        ? `=== ADDITIONAL RESUME CONTEXT ===\n${resumeSummary.slice(0, 6000)}`
+        ? `=== BASE RESUME CONTEXT ===\n${resumeSummary.slice(0, 6000)}`
         : "",
     ]
       .filter(Boolean)
@@ -98,7 +94,7 @@ export async function POST(req: NextRequest) {
       system_instruction: [
         "You are an expert job-search outreach copywriter drafting direct emails to HR and Talent Acquisition teams.",
         "Use ONLY factual background provided in the tailored highlights or resume context; NEVER invent degrees, certifications, companies, or metrics.",
-        "If no specific resume details are provided, write a clean, credible outreach template referencing the target role/domain and noting that the tailored resume PDF is attached.",
+        "If no specific resume details are provided, write a clean, credible outreach template referencing the target role/domain and noting that the tailored resume is attached.",
         "Output plain text only inside the JSON body field (no markdown bolding, no bullet asterisks; use short paragraphs or simple dashes if needed).",
         "Mention that the updated resume is attached for review.",
       ].join(" "),

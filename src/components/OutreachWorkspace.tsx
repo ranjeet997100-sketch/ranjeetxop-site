@@ -1,29 +1,39 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   FileSpreadsheet,
-  LogOut,
   Mail,
+  PlugZap,
   Send,
   Sparkles,
 } from "lucide-react";
 import ContactManagerPanel from "@/components/ContactManagerPanel";
 import ResumeTailorPanel from "@/components/ResumeTailorPanel";
-import EmailComposerPanel from "@/components/EmailComposerPanel";
+import EmailComposerPanel, {
+  GmailVerifyState,
+} from "@/components/EmailComposerPanel";
+import { fetchPreloadedContacts } from "@/lib/excel";
+import {
+  loadAllTailoredResumesMeta,
+  loadBaseResume,
+} from "@/lib/resumeStore";
 import {
   ContactStatus,
+  GmailCredentials,
   HrContact,
   ImportedSummaryMetrics,
+  SavedTailoredResumeMeta,
+  StoredBaseResumeMeta,
   SUPPORT_EMAIL,
-  TailoredResumeResult,
 } from "@/lib/types";
 
 type ActiveTab = "contacts" | "tailor" | "compose";
 
-const STORAGE_CONTACTS_KEY = "hr_outreach_contacts_v1";
-const STORAGE_SUMMARY_KEY = "hr_outreach_summary_v1";
-const STORAGE_RESUME_KEY = "hr_outreach_base_resume_v1";
+const STORAGE_CONTACTS_KEY = "hr_outreach_contacts_v2";
+const STORAGE_SUMMARY_KEY = "hr_outreach_summary_v2";
+const SESSION_GMAIL_KEY = "hr_outreach_gmail_session_v1";
 
 export default function OutreachWorkspace() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("contacts");
@@ -32,52 +42,130 @@ export default function OutreachWorkspace() {
   const [contacts, setContacts] = useState<HrContact[]>([]);
   const [importedSummary, setImportedSummary] =
     useState<ImportedSummaryMetrics | null>(null);
+  const [loadingDefaultData, setLoadingDefaultData] = useState(true);
+  const [defaultDataError, setDefaultDataError] = useState<string | null>(null);
+
   const [selectedContactId, setSelectedContactId] = useState<string | null>(
     null
   );
+  const [checkedContactIds, setCheckedContactIds] = useState<string[]>([]);
+  const [filteredContacts, setFilteredContacts] = useState<HrContact[]>([]);
 
-  // Resume tailoring state
-  const [baseResumeText, setBaseResumeText] = useState("");
-  const [targetCompany, setTargetCompany] = useState("");
-  const [targetRole, setTargetRole] = useState("");
-  const [jobDescription, setJobDescription] = useState("");
-  const [tailorResult, setTailorResult] =
-    useState<TailoredResumeResult | null>(null);
+  // Base resume & saved company-specific tailored resumes (IndexedDB)
+  const [baseResumeMeta, setBaseResumeMeta] =
+    useState<StoredBaseResumeMeta | null>(null);
+  const [baseResumeBytes, setBaseResumeBytes] = useState<Uint8Array | null>(
+    null
+  );
+  const [tailoredResumes, setTailoredResumes] = useState<
+    SavedTailoredResumeMeta[]
+  >([]);
 
-  // Shared highlights piped from Resume Tailor -> Email Generator
+  // Shared notes piped into Email Composer
   const [tailoredNotes, setTailoredNotes] = useState("");
 
-  // Load saved workspace data from localStorage on client mount
-  useEffect(() => {
+  // Per-user Gmail credentials (browser sessionStorage ONLY — never persisted on server)
+  const [gmailCreds, setGmailCreds] = useState<GmailCredentials>({
+    email: "",
+    appPassword: "",
+  });
+  const [gmailVerify, setGmailVerify] = useState<GmailVerifyState>({
+    status: "idle",
+  });
+
+  const loadPreloadedDataset = useCallback(async () => {
+    setLoadingDefaultData(true);
+    setDefaultDataError(null);
     try {
-      const savedContacts = localStorage.getItem(STORAGE_CONTACTS_KEY);
-      if (savedContacts) {
-        const parsed = JSON.parse(savedContacts) as HrContact[];
-        if (Array.isArray(parsed)) {
-          setContacts(parsed);
-          if (parsed[0]) setSelectedContactId(parsed[0].id);
-        }
+      const parsed = await fetchPreloadedContacts();
+      setContacts(parsed.contacts);
+      setImportedSummary(parsed.summary);
+      setCheckedContactIds([]);
+      if (parsed.contacts[0]) {
+        setSelectedContactId(parsed.contacts[0].id);
       }
-      const savedSummary = localStorage.getItem(STORAGE_SUMMARY_KEY);
-      if (savedSummary) {
-        setImportedSummary(
-          JSON.parse(savedSummary) as ImportedSummaryMetrics | null
-        );
-      }
-      const savedResume = localStorage.getItem(STORAGE_RESUME_KEY);
-      if (savedResume) {
-        setBaseResumeText(savedResume);
-      }
-    } catch {
-      // ignore corrupted storage
+    } catch (err) {
+      setDefaultDataError(
+        err instanceof Error
+          ? err.message
+          : "Failed to load default HR contacts spreadsheet."
+      );
     } finally {
-      setHydrated(true);
+      setLoadingDefaultData(false);
     }
   }, []);
 
-  // Persist changes back to localStorage
+  // Initial client hydration: load saved state or auto-fetch pre-loaded Excel dataset
   useEffect(() => {
-    if (!hydrated) return;
+    let cancelled = false;
+
+    async function hydrateWorkspace() {
+      // 1. Restore session-only Gmail creds if present
+      try {
+        const savedGmail = sessionStorage.getItem(SESSION_GMAIL_KEY);
+        if (savedGmail) {
+          const parsedGmail = JSON.parse(savedGmail) as GmailCredentials;
+          if (parsedGmail && typeof parsedGmail.email === "string") {
+            setGmailCreds({
+              email: parsedGmail.email,
+              appPassword: parsedGmail.appPassword ?? "",
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      // 2. Restore contacts from localStorage if user already modified them; else fetch pre-loaded public Excel
+      let loadedContactsFromLocal = false;
+      try {
+        const savedContacts = localStorage.getItem(STORAGE_CONTACTS_KEY);
+        if (savedContacts) {
+          const parsed = JSON.parse(savedContacts) as HrContact[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setContacts(parsed);
+            setSelectedContactId(parsed[0].id);
+            loadedContactsFromLocal = true;
+          }
+        }
+        const savedSummary = localStorage.getItem(STORAGE_SUMMARY_KEY);
+        if (savedSummary) {
+          setImportedSummary(
+            JSON.parse(savedSummary) as ImportedSummaryMetrics | null
+          );
+        }
+      } catch {
+        // ignore
+      }
+
+      if (!loadedContactsFromLocal && !cancelled) {
+        await loadPreloadedDataset();
+      } else {
+        setLoadingDefaultData(false);
+      }
+
+      // 3. Load base resume & saved company-specific tailored resumes from IndexedDB
+      const [base, savedTailored] = await Promise.all([
+        loadBaseResume(),
+        loadAllTailoredResumesMeta(),
+      ]);
+      if (!cancelled) {
+        setBaseResumeMeta(base.meta);
+        setBaseResumeBytes(base.bytes);
+        setTailoredResumes(savedTailored);
+        setHydrated(true);
+      }
+    }
+
+    hydrateWorkspace();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadPreloadedDataset]);
+
+  // Persist contact updates locally
+  useEffect(() => {
+    if (!hydrated || contacts.length === 0) return;
     try {
       localStorage.setItem(STORAGE_CONTACTS_KEY, JSON.stringify(contacts));
     } catch {
@@ -93,23 +181,37 @@ export default function OutreachWorkspace() {
         JSON.stringify(importedSummary)
       );
     } catch {
-      // ignore quota errors
+      // ignore
     }
   }, [importedSummary, hydrated]);
 
+  // Persist user Gmail creds in sessionStorage only
   useEffect(() => {
     if (!hydrated) return;
     try {
-      localStorage.setItem(STORAGE_RESUME_KEY, baseResumeText);
+      if (gmailCreds.email || gmailCreds.appPassword) {
+        sessionStorage.setItem(SESSION_GMAIL_KEY, JSON.stringify(gmailCreds));
+      } else {
+        sessionStorage.removeItem(SESSION_GMAIL_KEY);
+      }
     } catch {
-      // ignore quota errors
+      // ignore
     }
-  }, [baseResumeText, hydrated]);
+  }, [gmailCreds, hydrated]);
 
   const selectedContact = useMemo(
     () => contacts.find((c) => c.id === selectedContactId) ?? null,
     [contacts, selectedContactId]
   );
+
+  const checkedContacts = useMemo(() => {
+    const set = new Set(checkedContactIds);
+    return contacts.filter((c) => set.has(c.id));
+  }, [contacts, checkedContactIds]);
+
+  const handleFilteredContactsChange = useCallback((filtered: HrContact[]) => {
+    setFilteredContacts(filtered);
+  }, []);
 
   function handleSelectContact(contact: HrContact) {
     setSelectedContactId(contact.id);
@@ -117,14 +219,46 @@ export default function OutreachWorkspace() {
 
   function handleComposeContact(contact: HrContact) {
     setSelectedContactId(contact.id);
+    const saved = tailoredResumes.find(
+      (r) =>
+        r.contactId === contact.id ||
+        r.companyName.trim().toLowerCase() ===
+          contact.companyName.trim().toLowerCase()
+    );
+    if (saved) {
+      setTailoredNotes(
+        [
+          saved.result.outreachHighlights,
+          `Aligned skills: ${saved.result.safeSkillsToAdd.join(", ")}`,
+        ].join("\n")
+      );
+    }
     setActiveTab("compose");
   }
 
   function handleTailorForContact(contact: HrContact) {
     setSelectedContactId(contact.id);
-    setTargetCompany(contact.companyName);
-    if (contact.role) setTargetRole(contact.role);
     setActiveTab("tailor");
+  }
+
+  function handleUseTailoredInEmail(resume: SavedTailoredResumeMeta) {
+    const matchedContact = contacts.find(
+      (c) =>
+        c.id === resume.contactId ||
+        c.companyName.trim().toLowerCase() ===
+          resume.companyName.trim().toLowerCase()
+    );
+    if (matchedContact) {
+      setSelectedContactId(matchedContact.id);
+    }
+    setTailoredNotes(
+      [
+        resume.result.outreachHighlights,
+        `Headline alignment: ${resume.result.suggestedHeadline}`,
+        `Safe aligned skills: ${resume.result.safeSkillsToAdd.join(", ")}`,
+      ].join("\n")
+    );
+    setActiveTab("compose");
   }
 
   function handleUpdateContactStatus(
@@ -145,16 +279,6 @@ export default function OutreachWorkspace() {
           : c
       )
     );
-  }
-
-  function handleFeedToEmailGenerator(highlights: string) {
-    setTailoredNotes(highlights);
-    setActiveTab("compose");
-  }
-
-  async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    window.location.reload();
   }
 
   return (
@@ -203,7 +327,7 @@ export default function OutreachWorkspace() {
               }`}
             >
               <Sparkles className="h-3.5 w-3.5" />
-              Resume Tailor
+              Resume Tailor ({tailoredResumes.length})
             </button>
             <button
               type="button"
@@ -219,13 +343,27 @@ export default function OutreachWorkspace() {
             </button>
           </nav>
 
+          {/* Gmail Connection Shortcut Badge */}
           <button
             type="button"
-            onClick={handleLogout}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50"
+            onClick={() => setActiveTab("compose")}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+              gmailVerify.status === "connected"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+            }`}
           >
-            <LogOut className="h-3.5 w-3.5" />
-            Lock
+            {gmailVerify.status === "connected" ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                Gmail Connected
+              </>
+            ) : (
+              <>
+                <PlugZap className="h-3.5 w-3.5 text-slate-500" />
+                Connect Gmail
+              </>
+            )}
           </button>
         </div>
 
@@ -234,7 +372,7 @@ export default function OutreachWorkspace() {
           <div className="border-t border-slate-100 bg-slate-50/90">
             <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs sm:px-6 lg:px-8">
               <div className="flex flex-wrap items-center gap-2 text-slate-700">
-                <span className="font-semibold text-slate-500">Selected:</span>
+                <span className="font-semibold text-slate-500">Active:</span>
                 <span className="font-bold text-slate-950">
                   {selectedContact.companyName}
                 </span>
@@ -248,14 +386,14 @@ export default function OutreachWorkspace() {
                 )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-3">
                 {activeTab !== "tailor" && (
                   <button
                     type="button"
                     onClick={() => handleTailorForContact(selectedContact)}
                     className="text-[11px] font-semibold text-indigo-700 hover:underline"
                   >
-                    Tailor Resume →
+                    Auto-Tailor Resume →
                   </button>
                 )}
                 {activeTab !== "compose" && (
@@ -281,27 +419,36 @@ export default function OutreachWorkspace() {
             setContacts={setContacts}
             importedSummary={importedSummary}
             setImportedSummary={setImportedSummary}
+            loadingDefaultData={loadingDefaultData}
+            defaultDataError={defaultDataError}
+            onReloadPreloaded={loadPreloadedDataset}
             selectedContactId={selectedContactId}
+            checkedContactIds={checkedContactIds}
+            setCheckedContactIds={setCheckedContactIds}
+            onFilteredContactsChange={handleFilteredContactsChange}
+            tailoredResumes={tailoredResumes}
             onSelectContact={handleSelectContact}
             onComposeContact={handleComposeContact}
             onTailorForContact={handleTailorForContact}
+            onOpenBatchTailor={() => setActiveTab("tailor")}
           />
         )}
 
         {activeTab === "tailor" && (
           <ResumeTailorPanel
-            baseResumeText={baseResumeText}
-            setBaseResumeText={setBaseResumeText}
+            baseResumeMeta={baseResumeMeta}
+            baseResumeBytes={baseResumeBytes}
+            onBaseResumeUpdated={(meta, bytes) => {
+              setBaseResumeMeta(meta);
+              setBaseResumeBytes(bytes);
+            }}
             selectedContact={selectedContact}
-            targetCompany={targetCompany}
-            setTargetCompany={setTargetCompany}
-            targetRole={targetRole}
-            setTargetRole={setTargetRole}
-            jobDescription={jobDescription}
-            setJobDescription={setJobDescription}
-            tailorResult={tailorResult}
-            setTailorResult={setTailorResult}
-            onFeedToEmailGenerator={handleFeedToEmailGenerator}
+            checkedContacts={checkedContacts}
+            filteredContacts={filteredContacts}
+            tailoredResumes={tailoredResumes}
+            setTailoredResumes={setTailoredResumes}
+            onJumpToContacts={() => setActiveTab("contacts")}
+            onUseTailoredInEmail={handleUseTailoredInEmail}
           />
         )}
 
@@ -312,7 +459,12 @@ export default function OutreachWorkspace() {
             onSelectContactId={setSelectedContactId}
             tailoredNotes={tailoredNotes}
             setTailoredNotes={setTailoredNotes}
-            baseResumeText={baseResumeText}
+            baseResumeText={baseResumeMeta?.text ?? ""}
+            tailoredResumes={tailoredResumes}
+            gmailCreds={gmailCreds}
+            setGmailCreds={setGmailCreds}
+            gmailVerify={gmailVerify}
+            setGmailVerify={setGmailVerify}
             onUpdateContactStatus={handleUpdateContactStatus}
           />
         )}

@@ -4,6 +4,7 @@ import { ContactStatus, HrContact, ImportedSummaryMetrics } from "@/lib/types";
 export const CONTACTS_SHEET_NAME = "Sent HR Contacts";
 export const SUMMARY_SHEET_NAME = "Summary";
 export const DEFAULT_EXCEL_FILENAME = "sent_job_applications_hr_contacts.xlsx";
+export const PRELOADED_EXCEL_URL = "/data/sent_job_applications_hr_contacts.xlsx";
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -125,10 +126,9 @@ export interface ParsedWorkbookResult {
   sourceSheetName: string;
 }
 
-export async function parseContactsFile(
-  file: File
-): Promise<ParsedWorkbookResult> {
-  const buffer = await file.arrayBuffer();
+export function parseContactsArrayBuffer(
+  buffer: ArrayBuffer
+): ParsedWorkbookResult {
   const workbook = XLSX.read(buffer, { type: "array" });
 
   // Locate Sheet 1 ("Sent HR Contacts") and explicitly ignore "Summary" when reading contacts
@@ -147,7 +147,7 @@ export async function parseContactsFile(
     exactContactsSheet ?? nonSummaryFirstSheet ?? workbook.SheetNames[0];
 
   if (!targetSheetName) {
-    throw new Error("The uploaded file does not contain any readable sheets.");
+    throw new Error("The workbook does not contain any readable sheets.");
   }
 
   const contactsSheet = workbook.Sheets[targetSheetName];
@@ -176,7 +176,6 @@ export async function parseContactsFile(
       "City",
     ]);
 
-    // Skip completely empty rows
     if (!companyName && !hrEmail && !corporateOfficeLocation) {
       return;
     }
@@ -193,8 +192,14 @@ export async function parseContactsFile(
     const statusRaw = getColumnValue(row, ["Status", "Outreach Status"]);
     const sentAt = getColumnValue(row, ["Sent At", "Sent Date", "Timestamp"]);
 
+    // Stable deterministic-friendly ID for preloaded & imported rows
+    const stableSlug = `${companyName}-${hrEmail}-${index}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .slice(0, 48);
+
     contacts.push({
-      id: `hr-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `hr-${sNo}-${stableSlug}`,
       sNo,
       companyName,
       hrEmail,
@@ -218,13 +223,30 @@ export async function parseContactsFile(
   };
 }
 
+export async function parseContactsFile(
+  file: File
+): Promise<ParsedWorkbookResult> {
+  const buffer = await file.arrayBuffer();
+  return parseContactsArrayBuffer(buffer);
+}
+
+export async function fetchPreloadedContacts(): Promise<ParsedWorkbookResult> {
+  const res = await fetch(PRELOADED_EXCEL_URL, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(
+      `Unable to load default contact list (${res.status} ${res.statusText}).`
+    );
+  }
+  const buffer = await res.arrayBuffer();
+  return parseContactsArrayBuffer(buffer);
+}
+
 export function exportContactsToExcel(
   contacts: HrContact[],
   filename = DEFAULT_EXCEL_FILENAME
 ): void {
   const metrics = computeContactMetrics(contacts);
 
-  // Sheet 1: Sent HR Contacts (exact requested columns)
   const contactRows = contacts.map((c, idx) => ({
     "S.No.": idx + 1,
     "Company Name": c.companyName,
@@ -264,7 +286,6 @@ export function exportContactsToExcel(
     { wch: 24 },
   ];
 
-  // Sheet 2: Summary
   const summaryRows = [
     { Metric: "Total Unique Emails", Value: metrics.totalUniqueEmails },
     { Metric: "Total Unique Companies", Value: metrics.totalUniqueCompanies },
