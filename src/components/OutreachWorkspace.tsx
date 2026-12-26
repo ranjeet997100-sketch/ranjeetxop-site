@@ -5,13 +5,16 @@ import Link from "next/link";
 import { signIn, signOut, useSession } from "next-auth/react";
 import {
   CheckCircle2,
+  Coins,
   FileSpreadsheet,
   Lock,
   LogOut,
   Mail,
+  Plus,
   Send,
   Sparkles,
 } from "lucide-react";
+import BuyCreditsModal from "@/components/BuyCreditsModal";
 import ContactManagerPanel from "@/components/ContactManagerPanel";
 import ResumeTailorPanel from "@/components/ResumeTailorPanel";
 import EmailComposerPanel from "@/components/EmailComposerPanel";
@@ -22,7 +25,9 @@ import {
   getUserStorageKey,
   loadAllTailoredResumesMeta,
   loadBaseResume,
+  loadUserCredits,
   loadUserProfile,
+  saveUserCredits,
 } from "@/lib/resumeStore";
 import {
   ContactStatus,
@@ -74,6 +79,10 @@ export default function OutreachWorkspace() {
 
   // Shared notes piped into Email Composer
   const [tailoredNotes, setTailoredNotes] = useState("");
+
+  // Per-Gmail prepaid credit balance & Razorpay modal state
+  const [credits, setCredits] = useState<number>(0);
+  const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
 
   const googleConnected = Boolean(
     session?.user?.email && session?.accessToken && !session?.error
@@ -147,10 +156,11 @@ export default function OutreachWorkspace() {
         setLoadingDefaultData(false);
       }
 
-      const [profile, base, savedTailored] = await Promise.all([
+      const [profile, base, savedTailored, savedCredits] = await Promise.all([
         loadUserProfile(userKey),
         loadBaseResume(userKey),
         loadAllTailoredResumesMeta(userKey),
+        loadUserCredits(userKey),
       ]);
 
       if (!cancelled) {
@@ -158,6 +168,7 @@ export default function OutreachWorkspace() {
         setBaseResumeMeta(base.meta);
         setBaseResumeBytes(base.bytes);
         setTailoredResumes(savedTailored);
+        setCredits(savedCredits);
         setHydratedKey(userKey);
       }
     }
@@ -266,6 +277,24 @@ export default function OutreachWorkspace() {
     );
   }
 
+  const handleAddCredits = useCallback(
+    async (creditsToAdd: number) => {
+      const next = Math.max(0, credits + Math.floor(creditsToAdd));
+      setCredits(next);
+      await saveUserCredits(userKey, next);
+    },
+    [credits, userKey]
+  );
+
+  const handleDeductCredits = useCallback(
+    async (cost: number) => {
+      const next = Math.max(0, credits - Math.floor(cost));
+      setCredits(next);
+      await saveUserCredits(userKey, next);
+    },
+    [credits, userKey]
+  );
+
   function handleConnectGoogle() {
     void signIn(
       "google",
@@ -341,8 +370,24 @@ export default function OutreachWorkspace() {
             </button>
           </nav>
 
-          {/* Right Controls: Google OAuth & PIN Lock */}
+          {/* Right Controls: Credit Wallet, Google OAuth & PIN Lock */}
           <div className="flex flex-wrap items-center gap-2">
+            {/* Credit Wallet Badge + Buy Credits */}
+            <div className="inline-flex items-center overflow-hidden rounded-xl border border-amber-200 bg-amber-50/90">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 font-mono text-xs font-bold text-amber-950 tabular-nums">
+                <Coins className="h-3.5 w-3.5 text-amber-600" />
+                Credits: {credits}
+              </span>
+              <button
+                type="button"
+                onClick={() => setBuyCreditsOpen(true)}
+                className="inline-flex items-center gap-1 border-l border-amber-200 bg-amber-100/80 px-2.5 py-1.5 text-xs font-semibold text-amber-950 transition-colors hover:bg-amber-200/80"
+              >
+                <Plus className="h-3 w-3" />
+                Buy Credits
+              </button>
+            </div>
+
             {googleConnected ? (
               <div className="flex items-center gap-1.5">
                 <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800">
@@ -492,10 +537,22 @@ export default function OutreachWorkspace() {
             userProfile={userProfile}
             baseResumeText={baseResumeMeta?.text ?? ""}
             tailoredResumes={tailoredResumes}
+            credits={credits}
+            onDeductCredits={handleDeductCredits}
+            onOpenBuyCredits={() => setBuyCreditsOpen(true)}
             onUpdateContactStatus={handleUpdateContactStatus}
           />
         )}
       </main>
+
+      <BuyCreditsModal
+        open={buyCreditsOpen}
+        onClose={() => setBuyCreditsOpen(false)}
+        currentCredits={credits}
+        userEmail={activeGmailEmail}
+        userName={userProfile?.fullName || session?.user?.name || ""}
+        onCreditsAdded={handleAddCredits}
+      />
 
       {/* Minimal Support Footer */}
       <footer className="border-t border-slate-200 bg-white py-4">

@@ -37,7 +37,7 @@ const EMAIL_RESPONSE_SCHEMA = {
     body: {
       type: "string",
       description:
-        "Plain-text email body strictly following the exact required outreach template with zero Markdown bolding, zero bullet symbols (* or -), and zero Do's/Don'ts commentary.",
+        "Plain-text email body preserving exact blank lines (\\n\\n) between every logical paragraph block, with zero Markdown bolding, zero bullet symbols (* or -), and zero Do's/Don'ts commentary.",
     },
   },
   required: ["subject", "body"],
@@ -93,10 +93,10 @@ export async function POST(req: NextRequest) {
 
     const toneNote =
       tone === "Follow-up"
-        ? "Keep the exact structure below, adjusting line 4 gently to politely follow up on your candidacy for the role."
+        ? "Keep the exact structure and blank lines below, adjusting the candidacy line gently to politely follow up on your application."
         : tone === "Concise"
-          ? "Keep the middle paragraph extra tight (2-3 crisp sentences)."
-          : "Keep the middle paragraph polished, direct, and concise (3-4 sentences).";
+          ? "Keep the middle paragraph extra crisp (2-3 concise sentences)."
+          : "Keep the middle paragraph polished, direct, and concise (2-4 sentences).";
 
     const prompt = [
       `HR Greeting Name: ${hrFirstName}`,
@@ -126,19 +126,26 @@ export async function POST(req: NextRequest) {
 
     const systemInstruction = [
       "You draft polite, direct, concise plain-text HR outreach emails.",
-      "STRICT TEMPLATE RULE: The `body` MUST follow this exact line-by-line structure:",
+      "STRICT PARAGRAPH SPACING & TEMPLATE RULE: The `body` MUST follow this EXACT layout with blank lines (\\n\\n) separating each paragraph block:",
       "",
       `Hello ${hrFirstName},`,
       "Hope you are doing well.",
+      "",
       "I am a {student/professional headline extracted strictly from the resume, e.g., PGDM in FinTech student at Delhi School of Business}.",
+      "",
       `I wish to propose my candidacy for ${targetRoleLabel} at ${companyName}.`,
-      "{2-4 concise sentences grounded strictly in the uploaded resume covering: passion/value for improving systems and applying learnings to real-world finance/FinTech applications, key internships/experience with real company names from the resume, real certifications from the resume (such as FMVA®, NISM Series XV, FTIP® if present), and notable achievements — ZERO fabrication.}",
+      "",
+      "{2-4 concise sentences grounded strictly in the uploaded resume covering experience with real company names, certifications, and key achievements — ZERO fabrication.}",
+      "",
       `Here’s my resume. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${companyName}.`,
+      "",
       "Hoping to hear from you soon.",
+      "",
       "Warm Regards,",
       "{Candidate Full Name}",
       "",
       "CRITICAL FORMATTING RULES:",
+      "- Keep exact blank lines (\\n\\n) between paragraphs as shown above. Never merge paragraphs into one wall of text.",
       "- Plain text ONLY. NO Markdown bolding (**), NO italics, NO bullet symbols (* or - or •).",
       "- NEVER include any 'Do's / Don'ts' tips, notes, or meta commentary.",
       "- NEVER fabricate degrees, institutions, companies, certifications, or metrics that are not present in the uploaded resume.",
@@ -170,7 +177,6 @@ export async function POST(req: NextRequest) {
         },
       });
     } catch {
-      // Seamless deterministic fallback in the exact requested format
       return NextResponse.json({ result: fallbackResult });
     }
   } catch (err) {

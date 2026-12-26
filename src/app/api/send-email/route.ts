@@ -12,7 +12,6 @@ const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel Hobby safe)
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function encodeHeaderValue(value: string): string {
-  // Use RFC 2047 Base64 encoding when header contains non-ASCII characters
   if (/^[\x20-\x7E]*$/.test(value)) {
     return value.replace(/[\r\n]+/g, " ");
   }
@@ -21,6 +20,35 @@ function encodeHeaderValue(value: string): string {
 
 function wrapBase64(b64: string): string {
   return b64.replace(/.{1,76}/g, "$&\r\n").trimEnd();
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function normalizeCrlf(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n/g, "\r\n");
+}
+
+function buildCleanEmailHtml(bodyText: string): string {
+  const normalized = bodyText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  const paragraphs = normalized
+    .split(/\n{2,}/)
+    .map((block) => {
+      const htmlLines = block
+        .split("\n")
+        .map((line) => escapeHtml(line))
+        .join("<br>");
+      return `<p style="margin:0 0 14px 0;">${htmlLines}</p>`;
+    })
+    .join("");
+
+  return `<!DOCTYPE html><html><body style="margin:0;padding:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#111827;">${paragraphs}</body></html>`;
 }
 
 function buildRfc2822Message(params: {
@@ -42,40 +70,58 @@ function buildRfc2822Message(params: {
     `MIME-Version: 1.0`,
   ];
 
-  const encodedBody = wrapBase64(Buffer.from(bodyText, "utf8").toString("base64"));
+  const crlfPlainText = normalizeCrlf(bodyText);
+  const cleanHtml = buildCleanEmailHtml(bodyText);
+
+  const encodedPlain = wrapBase64(
+    Buffer.from(crlfPlainText, "utf8").toString("base64")
+  );
+  const encodedHtml = wrapBase64(
+    Buffer.from(cleanHtml, "utf8").toString("base64")
+  );
+
+  const altBoundary = `----=_Alt_${randomBytes(12).toString("hex")}`;
+  const alternativePart = [
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    "",
+    `--${altBoundary}`,
+    `Content-Type: text/plain; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    "",
+    encodedPlain,
+    "",
+    `--${altBoundary}`,
+    `Content-Type: text/html; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    "",
+    encodedHtml,
+    "",
+    `--${altBoundary}--`,
+  ].join("\r\n");
 
   if (!attachment) {
-    return [
-      ...commonHeaders,
-      `Content-Type: text/plain; charset="UTF-8"`,
-      `Content-Transfer-Encoding: base64`,
-      "",
-      encodedBody,
-    ].join("\r\n");
+    return [...commonHeaders, alternativePart].join("\r\n");
   }
 
-  const boundary = `----=_Part_${randomBytes(12).toString("hex")}`;
+  const mixedBoundary = `----=_Mixed_${randomBytes(12).toString("hex")}`;
   const safeFilename = attachment.filename.replace(/["\r\n]/g, "");
   const encodedAttachment = wrapBase64(attachment.content.toString("base64"));
 
   return [
     ...commonHeaders,
-    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
     "",
-    `--${boundary}`,
-    `Content-Type: text/plain; charset="UTF-8"`,
-    `Content-Transfer-Encoding: base64`,
+    `--${mixedBoundary}`,
+    alternativePart,
     "",
-    encodedBody,
-    "",
-    `--${boundary}`,
+    `--${mixedBoundary}`,
     `Content-Type: ${attachment.contentType}; name="${safeFilename}"`,
     `Content-Disposition: attachment; filename="${safeFilename}"`,
     `Content-Transfer-Encoding: base64`,
     "",
     encodedAttachment,
     "",
-    `--${boundary}--`,
+    `--${mixedBoundary}--`,
   ].join("\r\n");
 }
 
@@ -157,7 +203,6 @@ export async function POST(req: NextRequest) {
     // 1. Primary path: Send via signed-in user's Google OAuth Gmail API (gmail.send)
     const session = await getServerSession(authOptions);
     if (session?.accessToken && !session.error) {
-      // Verify the OAuth token actually holds the gmail.send scope
       const hasSendScopeFromSession = session.scope
         ? session.scope
             .split(/\s+/)
@@ -228,7 +273,12 @@ export async function POST(req: NextRequest) {
               : rawErr ||
                 `Gmail API error (${gmailRes.status}). Please click 'Disconnect' and reconnect your Google account.`,
           },
-          { status: gmailRes.status === 401 || gmailRes.status === 403 ? gmailRes.status : 502 }
+          {
+            status:
+              gmailRes.status === 401 || gmailRes.status === 403
+                ? gmailRes.status
+                : 502,
+          }
         );
       }
 
@@ -277,7 +327,8 @@ export async function POST(req: NextRequest) {
       to,
       replyTo: smtpUser,
       subject,
-      text: bodyText,
+      text: normalizeCrlf(bodyText),
+      html: buildCleanEmailHtml(bodyText),
       attachments: parsedAttachment ? [parsedAttachment] : [],
     });
 

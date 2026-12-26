@@ -5,10 +5,11 @@ import {
 } from "@/lib/types";
 
 const DB_NAME = "hr_outreach_resume_store_v2";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const PROFILE_STORE = "profiles";
 const BASE_STORE = "base_resumes";
 const TAILORED_STORE = "tailored_resumes";
+const WALLET_STORE = "wallets";
 
 // In-memory fallback map when IndexedDB is unavailable (namespaced by userKey)
 const memoryBytesMap = new Map<string, Uint8Array>();
@@ -20,9 +21,22 @@ export function getUserNamespace(email: string | null | undefined): string {
 
 export function getUserStorageKey(
   userKey: string,
-  suffix: "profile" | "baseResume" | "tailoredResumes" | "contacts" | "summary"
+  suffix:
+    | "profile"
+    | "baseResume"
+    | "tailoredResumes"
+    | "contacts"
+    | "summary"
+    | "credits"
 ): string {
   return `${userKey}:${suffix}`;
+}
+
+interface StoredWalletRecord {
+  key: string; // `${userKey}:credits`
+  userKey: string;
+  credits: number;
+  updatedAt: string;
 }
 
 interface StoredProfileRecord {
@@ -62,6 +76,9 @@ function openDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(TAILORED_STORE)) {
           db.createObjectStore(TAILORED_STORE, { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains(WALLET_STORE)) {
+          db.createObjectStore(WALLET_STORE, { keyPath: "key" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -354,4 +371,65 @@ export async function deleteTailoredResume(
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
+}
+
+export async function saveUserCredits(
+  userKey: string,
+  credits: number
+): Promise<void> {
+  const safeCredits = Math.max(0, Math.floor(credits));
+  const storageKey = getUserStorageKey(userKey, "credits");
+
+  try {
+    localStorage.setItem(storageKey, String(safeCredits));
+  } catch {
+    // ignore storage quota errors
+  }
+
+  const db = await openDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(WALLET_STORE, "readwrite");
+    const record: StoredWalletRecord = {
+      key: storageKey,
+      userKey,
+      credits: safeCredits,
+      updatedAt: new Date().toISOString(),
+    };
+    tx.objectStore(WALLET_STORE).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function loadUserCredits(userKey: string): Promise<number> {
+  const storageKey = getUserStorageKey(userKey, "credits");
+  const db = await openDb();
+
+  if (db) {
+    const record = await new Promise<StoredWalletRecord | undefined>(
+      (resolve) => {
+        const tx = db.transaction(WALLET_STORE, "readonly");
+        const req = tx.objectStore(WALLET_STORE).get(storageKey);
+        req.onsuccess = () =>
+          resolve(req.result as StoredWalletRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      }
+    );
+    if (record && Number.isFinite(record.credits)) {
+      return Math.max(0, Math.floor(record.credits));
+    }
+  }
+
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return Math.max(0, Math.floor(parsed));
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
 }

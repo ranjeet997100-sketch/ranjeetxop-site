@@ -29,27 +29,72 @@ export function extractJsonFromModelText<T>(
 }
 
 /**
- * Ensures the generated outreach email body is strictly plain text:
- * - Removes Markdown bold/italic/code markers
- * - Removes bullet prefixes (*, -, •)
- * - Strips any accidental "Do's / Don'ts" tip block if appended
+ * Sanitizes an outreach email body into clean plain text while strictly
+ * preserving `\n` and `\n\n` paragraph breaks:
+ * - Normalizes CRLF (`\r\n` -> `\n`)
+ * - Collapses only horizontal spaces (`[ \t]{2,}` -> ` `)
+ * - Removes Markdown bolding/bullets and any accidental Do's/Don'ts block
+ * - Ensures crisp blank lines (`\n\n`) between every logical email block
+ *   while keeping "Hello ...,\nHope you are doing well." and
+ *   "Warm Regards,\n{Full Name}" tightly paired.
  */
 export function sanitizePlainTextEmailBody(raw: string): string {
   const withoutDosDonts = raw
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
     .replace(/\n+(?:do'?s\s*(?:&|and|\/)\s*don'?ts|tips\s*:)[\s\S]*$/i, "")
     .trim();
 
-  return withoutDosDonts
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) =>
-      line
-        .replace(/^\s*[-*•]+\s+/, "")
-        .replace(/\*\*([^*]+)\*\*/g, "$1")
-        .replace(/__([^_]+)__/g, "$1")
-        .replace(/`([^`]+)`/g, "$1")
-        .trimEnd()
-    )
+  // Clean each line individually without ever collapsing newlines into spaces
+  const cleanedLines = withoutDosDonts.split("\n").map((line) =>
+    line
+      .replace(/^[ \t]*[-*•]+[ \t]+/, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim()
+  );
+
+  // Enforce clean blank lines (\n\n) between logical blocks if the model used single \n
+  const paragraphStartRegex =
+    /^(?:I am a\b|I wish to propose\b|I am writing to\b|Here[’']s my resume\b|Hoping to hear from you soon\b|Warm Regards,?\b)/i;
+
+  const formatted: string[] = [];
+  for (let i = 0; i < cleanedLines.length; i++) {
+    const line = cleanedLines[i];
+    const prev = formatted.length > 0 ? formatted[formatted.length - 1] : null;
+
+    if (line === "") {
+      // Preserve single blank line between paragraphs; avoid triple+ blanks
+      if (prev !== null && prev !== "") {
+        formatted.push("");
+      }
+      continue;
+    }
+
+    if (
+      prev !== null &&
+      prev !== "" &&
+      paragraphStartRegex.test(line)
+    ) {
+      formatted.push("");
+    }
+
+    // Also add a blank line after "I wish to propose..." if the next line is the experience paragraph
+    if (
+      prev !== null &&
+      prev !== "" &&
+      /^I wish to propose\b/i.test(prev) &&
+      !/^Here[’']s my resume\b/i.test(line)
+    ) {
+      formatted.push("");
+    }
+
+    formatted.push(line);
+  }
+
+  return formatted
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -68,8 +113,8 @@ export interface DeterministicEmailParams {
 }
 
 /**
- * Deterministic fallback template strictly matching the required outreach email format.
- * Used automatically when GEMINI_API_KEY is absent or a Gemini API call fails.
+ * Deterministic fallback template strictly matching the required outreach email format
+ * with crisp blank-line (`\n\n`) paragraph spacing.
  */
 export function buildDeterministicOutreachEmail(
   params: DeterministicEmailParams
@@ -117,16 +162,14 @@ export function buildDeterministicOutreachEmail(
 
   const body = sanitizePlainTextEmailBody(
     [
-      `Hello ${greetingName},`,
-      `Hope you are doing well.`,
+      `Hello ${greetingName},\nHope you are doing well.`,
       `I am a ${headline}.`,
       `I wish to propose my candidacy for ${role} at ${company}.`,
       summaryParagraph,
       `Here’s my resume. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${company}.`,
       `Hoping to hear from you soon.`,
-      `Warm Regards,`,
-      fullName,
-    ].join("\n")
+      `Warm Regards,\n${fullName}`,
+    ].join("\n\n")
   );
 
   return { subject, body };

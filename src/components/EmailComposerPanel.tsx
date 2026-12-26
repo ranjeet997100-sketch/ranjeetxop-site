@@ -7,6 +7,7 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Coins,
   Copy,
   FileCheck2,
   FileUp,
@@ -19,6 +20,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { EMAIL_CREDIT_COST } from "@/lib/credits";
 import { extractHrFirstName, maskEmail } from "@/lib/format";
 import { loadTailoredResumeBytes } from "@/lib/resumeStore";
 import {
@@ -40,6 +42,9 @@ interface EmailComposerPanelProps {
   userProfile: UserResumeProfile | null;
   baseResumeText: string;
   tailoredResumes: SavedTailoredResumeMeta[];
+  credits: number;
+  onDeductCredits: (cost: number) => Promise<void>;
+  onOpenBuyCredits: () => void;
   onUpdateContactStatus: (
     id: string,
     status: ContactStatus,
@@ -59,6 +64,9 @@ export default function EmailComposerPanel({
   userProfile,
   baseResumeText,
   tailoredResumes,
+  credits,
+  onDeductCredits,
+  onOpenBuyCredits,
   onUpdateContactStatus,
 }: EmailComposerPanelProps) {
   const { data: session, status: sessionStatus } = useSession();
@@ -262,6 +270,14 @@ export default function EmailComposerPanel({
   }
 
   async function handleSendEmail() {
+    if (credits < EMAIL_CREDIT_COST) {
+      setError(
+        `Insufficient credits (${credits} available). Sending an email requires ${EMAIL_CREDIT_COST} credits.`
+      );
+      onOpenBuyCredits();
+      return;
+    }
+
     if (!effectiveRecipientEmail || !subject.trim() || !body.trim()) {
       setError(
         "Recipient HR email, subject, and body are all required to send."
@@ -321,13 +337,15 @@ export default function EmailComposerPanel({
           );
         }
       } else {
+        // Deduct exactly 5 credits ONLY after HTTP 200 success
+        await onDeductCredits(EMAIL_CREDIT_COST);
         const sentAt = data.sentAt || new Date().toISOString();
         setSendSuccess(
           `Sent from ${data.from || session?.user?.email || SUPPORT_EMAIL} to ${maskEmail(
             effectiveRecipientEmail
           )} at ${new Date(sentAt).toLocaleTimeString()}${
             data.attachmentName ? ` with "${data.attachmentName}"` : ""
-          }.`
+          } (-${EMAIL_CREDIT_COST} credits).`
         );
         if (selectedContact && !useCustomEmail) {
           onUpdateContactStatus(selectedContact.id, "Sent", sentAt, "");
@@ -747,11 +765,11 @@ export default function EmailComposerPanel({
                 </div>
                 <textarea
                   id="email-body"
-                  rows={11}
+                  rows={14}
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
                   placeholder="Generate an email draft with Gemini or write directly here..."
-                  className="mt-1 w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
+                  className="mt-1 w-full whitespace-pre-wrap rounded-xl border border-slate-300 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
                 />
               </div>
 
@@ -835,16 +853,49 @@ export default function EmailComposerPanel({
                 </div>
               )}
 
-              {/* Send Button */}
+              {/* Insufficient Credits Gate Banner */}
+              {credits < EMAIL_CREDIT_COST && (
+                <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                  <div className="flex items-center gap-2">
+                    <Coins className="h-4 w-4 shrink-0 text-amber-600" />
+                    <span>
+                      <strong>Insufficient credits ({credits})</strong> — you
+                      need {EMAIL_CREDIT_COST} credits to send an email.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenBuyCredits}
+                    className="rounded-lg bg-slate-950 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    Buy Credits
+                  </button>
+                </div>
+              )}
+
+              {/* Send Button (5 Credits Gate) */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <p className="text-[11px] text-slate-500">
-                  Sending updates the contact&apos;s live status &amp; timestamp
-                  for Excel export.
-                </p>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                  <span>
+                    Balance:{" "}
+                    <strong className="font-mono text-slate-800">
+                      {credits} credits
+                    </strong>{" "}
+                    · Deducted only on success
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenBuyCredits}
+                    className="font-semibold text-indigo-700 hover:underline"
+                  >
+                    Buy Credits
+                  </button>
+                </div>
                 <button
                   type="button"
                   disabled={
                     sending ||
+                    credits < EMAIL_CREDIT_COST ||
                     !effectiveRecipientEmail ||
                     !subject.trim() ||
                     !body.trim()
@@ -860,7 +911,7 @@ export default function EmailComposerPanel({
                   ) : (
                     <>
                       <Send className="h-4 w-4" />
-                      Send Email via Gmail
+                      Send Email ({EMAIL_CREDIT_COST} Credits)
                     </>
                   )}
                 </button>
