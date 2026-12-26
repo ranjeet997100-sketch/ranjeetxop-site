@@ -14,10 +14,13 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
+import BulkSendModal from "@/components/BulkSendModal";
 import BuyCreditsModal from "@/components/BuyCreditsModal";
 import ContactManagerPanel from "@/components/ContactManagerPanel";
 import ResumeTailorPanel from "@/components/ResumeTailorPanel";
-import EmailComposerPanel from "@/components/EmailComposerPanel";
+import EmailComposerPanel, {
+  FollowUpContext,
+} from "@/components/EmailComposerPanel";
 import { fetchPreloadedContacts } from "@/lib/excel";
 import { maskEmail } from "@/lib/format";
 import {
@@ -80,9 +83,12 @@ export default function OutreachWorkspace() {
   // Shared notes piped into Email Composer
   const [tailoredNotes, setTailoredNotes] = useState("");
 
-  // Per-Gmail prepaid credit balance & Razorpay modal state
+  // Per-Gmail prepaid credit balance, Razorpay modal, Bulk Send modal & Follow-up context
   const [credits, setCredits] = useState<number>(0);
   const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
+  const [bulkSendOpen, setBulkSendOpen] = useState(false);
+  const [followUpContext, setFollowUpContext] =
+    useState<FollowUpContext | null>(null);
 
   const googleConnected = Boolean(
     session?.user?.email && session?.accessToken && !session?.error
@@ -224,6 +230,7 @@ export default function OutreachWorkspace() {
 
   function handleComposeContact(contact: HrContact) {
     setSelectedContactId(contact.id);
+    setFollowUpContext(null);
     const saved = tailoredResumes.find(
       (r) =>
         r.contactId === contact.id ||
@@ -235,6 +242,27 @@ export default function OutreachWorkspace() {
     }
     setActiveTab("compose");
   }
+
+  function handleFollowUpContact(contact: HrContact) {
+    setSelectedContactId(contact.id);
+    const formattedDate = contact.sentAt
+      ? new Date(contact.sentAt).toLocaleDateString("en-IN", {
+          day: "numeric",
+          month: "short",
+          year: "numeric",
+        })
+      : "earlier";
+    setFollowUpContext({
+      contactId: contact.id,
+      previousSentDate: formattedDate,
+      previousRole: contact.role || userProfile?.defaultRole || "",
+    });
+    setActiveTab("compose");
+  }
+
+  const handleClearFollowUpContext = useCallback(() => {
+    setFollowUpContext(null);
+  }, []);
 
   function handleTailorForContact(contact: HrContact) {
     setSelectedContactId(contact.id);
@@ -500,8 +528,11 @@ export default function OutreachWorkspace() {
             tailoredResumes={tailoredResumes}
             onSelectContact={handleSelectContact}
             onComposeContact={handleComposeContact}
+            onFollowUpContact={handleFollowUpContact}
             onTailorForContact={handleTailorForContact}
             onOpenBatchTailor={() => setActiveTab("tailor")}
+            onOpenBulkSend={() => setBulkSendOpen(true)}
+            onUpdateContactStatus={handleUpdateContactStatus}
           />
         )}
 
@@ -538,12 +569,35 @@ export default function OutreachWorkspace() {
             baseResumeText={baseResumeMeta?.text ?? ""}
             tailoredResumes={tailoredResumes}
             credits={credits}
+            followUpContext={followUpContext}
+            onClearFollowUpContext={handleClearFollowUpContext}
             onDeductCredits={handleDeductCredits}
             onOpenBuyCredits={() => setBuyCreditsOpen(true)}
             onUpdateContactStatus={handleUpdateContactStatus}
           />
         )}
       </main>
+
+      <BulkSendModal
+        open={bulkSendOpen}
+        onClose={() => setBulkSendOpen(false)}
+        selectedContacts={checkedContacts}
+        credits={credits}
+        userKey={userKey}
+        userProfile={userProfile}
+        baseResumeMeta={baseResumeMeta}
+        baseResumeBytes={baseResumeBytes}
+        senderName={userProfile?.fullName || session?.user?.name || ""}
+        onDeductCredits={handleDeductCredits}
+        onOpenBuyCredits={() => setBuyCreditsOpen(true)}
+        onUpdateContactStatus={handleUpdateContactStatus}
+        onPreparedResumeSaved={(meta) =>
+          setTailoredResumes((prev) => [
+            meta,
+            ...prev.filter((item) => item.id !== meta.id),
+          ])
+        }
+      />
 
       <BuyCreditsModal
         open={buyCreditsOpen}
@@ -554,10 +608,10 @@ export default function OutreachWorkspace() {
         onCreditsAdded={handleAddCredits}
       />
 
-      {/* Minimal Support Footer */}
+      {/* Minimal Support & Razorpay Compliance Footer */}
       <footer className="border-t border-slate-200 bg-white py-4">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 text-xs text-slate-500 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span>HR Outreach Workspace</span>
             <span>·</span>
             <Link
@@ -565,6 +619,27 @@ export default function OutreachWorkspace() {
               className="font-medium text-slate-600 hover:text-slate-950 hover:underline"
             >
               Privacy Policy
+            </Link>
+            <span>·</span>
+            <Link
+              href="/terms"
+              className="font-medium text-slate-600 hover:text-slate-950 hover:underline"
+            >
+              Terms
+            </Link>
+            <span>·</span>
+            <Link
+              href="/refunds"
+              className="font-medium text-slate-600 hover:text-slate-950 hover:underline"
+            >
+              Refund Policy
+            </Link>
+            <span>·</span>
+            <Link
+              href="/contact"
+              className="font-medium text-slate-600 hover:text-slate-950 hover:underline"
+            >
+              Contact
             </Link>
           </div>
           <span>

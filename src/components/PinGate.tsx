@@ -156,7 +156,7 @@ export default function PinGate({ pinConfigured }: PinGateProps) {
         </div>
       </div>
 
-      <footer className="mt-8 flex flex-wrap items-center justify-center gap-4 text-xs text-slate-500">
+      <footer className="mt-8 flex flex-wrap items-center justify-center gap-3 text-xs text-slate-500">
         <span>
           Support:{" "}
           <a
@@ -172,6 +172,27 @@ export default function PinGate({ pinConfigured }: PinGateProps) {
           className="font-medium text-slate-700 hover:text-slate-950 hover:underline"
         >
           Privacy Policy
+        </Link>
+        <span>·</span>
+        <Link
+          href="/terms"
+          className="font-medium text-slate-700 hover:text-slate-950 hover:underline"
+        >
+          Terms
+        </Link>
+        <span>·</span>
+        <Link
+          href="/refunds"
+          className="font-medium text-slate-700 hover:text-slate-950 hover:underline"
+        >
+          Refund Policy
+        </Link>
+        <span>·</span>
+        <Link
+          href="/contact"
+          className="font-medium text-slate-700 hover:text-slate-950 hover:underline"
+        >
+          Contact
         </Link>
       </footer>
     </div>

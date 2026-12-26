@@ -7,6 +7,9 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Coins,
   Copy,
   FileCheck2,
@@ -18,6 +21,7 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Target,
   X,
 } from "lucide-react";
 import { EMAIL_CREDIT_COST } from "@/lib/credits";
@@ -28,10 +32,17 @@ import {
   EmailTone,
   GeneratedEmailResult,
   HrContact,
+  JdMatchResult,
   SavedTailoredResumeMeta,
   SUPPORT_EMAIL,
   UserResumeProfile,
 } from "@/lib/types";
+
+export interface FollowUpContext {
+  contactId: string;
+  previousSentDate: string;
+  previousRole: string;
+}
 
 interface EmailComposerPanelProps {
   selectedContact: HrContact | null;
@@ -43,6 +54,8 @@ interface EmailComposerPanelProps {
   baseResumeText: string;
   tailoredResumes: SavedTailoredResumeMeta[];
   credits: number;
+  followUpContext: FollowUpContext | null;
+  onClearFollowUpContext: () => void;
   onDeductCredits: (cost: number) => Promise<void>;
   onOpenBuyCredits: () => void;
   onUpdateContactStatus: (
@@ -65,6 +78,8 @@ export default function EmailComposerPanel({
   baseResumeText,
   tailoredResumes,
   credits,
+  followUpContext,
+  onClearFollowUpContext,
   onDeductCredits,
   onOpenBuyCredits,
   onUpdateContactStatus,
@@ -100,6 +115,13 @@ export default function EmailComposerPanel({
   const [error, setError] = useState<string | null>(null);
   const [sendSuccess, setSendSuccess] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Collapsible JD Fit Score (ATS Resume-to-JD Match)
+  const [jdCardOpen, setJdCardOpen] = useState(false);
+  const [jdSnippet, setJdSnippet] = useState("");
+  const [jdLoading, setJdLoading] = useState(false);
+  const [jdError, setJdError] = useState<string | null>(null);
+  const [jdResult, setJdResult] = useState<JdMatchResult | null>(null);
 
   const googleConnected = Boolean(
     session?.user?.email && session?.accessToken && !session?.error
@@ -142,6 +164,20 @@ export default function EmailComposerPanel({
     }
   }, [userProfile, session?.user?.name, selectedContact?.role]);
 
+  // Apply Follow-up tone automatically when opened via Follow-up action
+  useEffect(() => {
+    if (
+      followUpContext &&
+      selectedContact &&
+      followUpContext.contactId === selectedContact.id
+    ) {
+      setTone("Follow-up");
+      if (followUpContext.previousRole) {
+        setRole(followUpContext.previousRole);
+      }
+    }
+  }, [followUpContext, selectedContact]);
+
   // Sync composer fields when selectedContact changes
   useEffect(() => {
     if (!selectedContact) return;
@@ -153,7 +189,12 @@ export default function EmailComposerPanel({
     setCategory(selectedContact.category);
     setError(null);
     setSendSuccess(null);
-  }, [selectedContact, userProfile?.defaultRole]);
+    setJdResult(null);
+    setJdError(null);
+    if (followUpContext && followUpContext.contactId !== selectedContact.id) {
+      onClearFollowUpContext();
+    }
+  }, [selectedContact, userProfile?.defaultRole, followUpContext, onClearFollowUpContext]);
 
   // Auto-attach matching company tailored resume (from IndexedDB) whenever contact/saved resume updates
   useEffect(() => {
@@ -202,6 +243,27 @@ export default function EmailComposerPanel({
       userProfile?.summary ||
       "";
 
+    const activeFollowUp =
+      tone === "Follow-up" &&
+      followUpContext &&
+      selectedContact &&
+      followUpContext.contactId === selectedContact.id
+        ? followUpContext
+        : tone === "Follow-up" && selectedContact?.sentAt
+          ? {
+              contactId: selectedContact.id,
+              previousSentDate: new Date(
+                selectedContact.sentAt
+              ).toLocaleDateString("en-IN", {
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+              }),
+              previousRole:
+                role || selectedContact.role || userProfile?.defaultRole || "",
+            }
+          : null;
+
     try {
       const res = await fetch("/api/generate-email", {
         method: "POST",
@@ -218,6 +280,8 @@ export default function EmailComposerPanel({
           resumeText: baseResumeText,
           defaultRole: userProfile?.defaultRole || "",
           skills: userProfile?.skills ?? [],
+          previousSentDate: activeFollowUp?.previousSentDate || "",
+          previousRole: activeFollowUp?.previousRole || "",
           senderName:
             senderName || userProfile?.fullName || session?.user?.name || "",
         }),
@@ -364,6 +428,45 @@ export default function EmailComposerPanel({
       }
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleCheckJdFit() {
+    if (!baseResumeText.trim()) {
+      setJdError("Upload your resume in Prepare Resume first to score JD fit.");
+      return;
+    }
+    if (jdSnippet.trim().length < 20) {
+      setJdError("Please paste at least 20 characters of the Job Description.");
+      return;
+    }
+
+    setJdLoading(true);
+    setJdError(null);
+    try {
+      const res = await fetch("/api/jd-match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          resumeText: baseResumeText,
+          jobDescription: jdSnippet,
+          companyName,
+          role,
+        }),
+      });
+      const data = (await res.json()) as {
+        result?: JdMatchResult;
+        error?: string;
+      };
+      if (!res.ok || !data.result) {
+        setJdError(data.error || "Unable to score JD match.");
+      } else {
+        setJdResult(data.result);
+      }
+    } catch {
+      setJdError("Network error while checking JD fit.");
+    } finally {
+      setJdLoading(false);
     }
   }
 
@@ -659,6 +762,158 @@ export default function EmailComposerPanel({
                   </button>
                 ))}
               </div>
+              {tone === "Follow-up" &&
+                (followUpContext?.previousSentDate ||
+                  selectedContact?.sentAt) && (
+                  <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                    <Clock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span>
+                      Follow-up referencing earlier email sent{" "}
+                      <strong>
+                        {followUpContext?.previousSentDate ||
+                          (selectedContact?.sentAt
+                            ? new Date(
+                                selectedContact.sentAt
+                              ).toLocaleDateString("en-IN", {
+                                day: "numeric",
+                                month: "short",
+                                year: "numeric",
+                              })
+                            : "")}
+                      </strong>
+                    </span>
+                  </div>
+                )}
+            </div>
+
+            {/* Collapsible ATS JD Fit Score (Optional) */}
+            <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <button
+                type="button"
+                onClick={() => setJdCardOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between text-xs font-semibold text-slate-800"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Target className="h-3.5 w-3.5 text-indigo-600" />
+                  Check JD Fit Score (Optional)
+                  {jdResult && (
+                    <span
+                      className={`ml-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
+                        jdResult.matchScore >= 70
+                          ? "bg-emerald-100 text-emerald-800"
+                          : jdResult.matchScore >= 45
+                            ? "bg-amber-100 text-amber-900"
+                            : "bg-rose-100 text-rose-800"
+                      }`}
+                    >
+                      {jdResult.matchScore}% Match
+                    </span>
+                  )}
+                </span>
+                {jdCardOpen ? (
+                  <ChevronUp className="h-4 w-4 text-slate-400" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-slate-400" />
+                )}
+              </button>
+
+              {jdCardOpen && (
+                <div className="mt-3 space-y-3 border-t border-slate-200/70 pt-3">
+                  <textarea
+                    rows={4}
+                    value={jdSnippet}
+                    onChange={(e) => setJdSnippet(e.target.value)}
+                    placeholder="Paste a Job Description snippet to check ATS keyword alignment before spending 5 credits..."
+                    className="w-full rounded-lg border border-slate-300 bg-white p-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                  />
+
+                  {jdError && (
+                    <p className="text-[11px] font-medium text-rose-700">
+                      {jdError}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={jdLoading || !jdSnippet.trim()}
+                    onClick={handleCheckJdFit}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {jdLoading ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Scoring JD Fit...
+                      </>
+                    ) : (
+                      <>
+                        <Target className="h-3.5 w-3.5" />
+                        Analyze JD Fit
+                      </>
+                    )}
+                  </button>
+
+                  {jdResult && (
+                    <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          ATS Fit Score
+                        </span>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 font-mono text-xs font-bold ${
+                            jdResult.matchScore >= 70
+                              ? "bg-emerald-100 text-emerald-800"
+                              : jdResult.matchScore >= 45
+                                ? "bg-amber-100 text-amber-900"
+                                : "bg-rose-100 text-rose-800"
+                          }`}
+                        >
+                          {jdResult.matchScore}%
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] leading-relaxed text-slate-600">
+                        {jdResult.verdict}
+                      </p>
+
+                      {jdResult.matchedKeywords.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">
+                            Matched Strengths
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {jdResult.matchedKeywords.map((kw) => (
+                              <span
+                                key={kw}
+                                className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-900"
+                              >
+                                {kw}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {jdResult.missingKeywords.length > 0 && (
+                        <div>
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                            Missing JD Keywords
+                          </p>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {jdResult.missingKeywords.map((kw) => (
+                              <span
+                                key={kw}
+                                className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                              >
+                                {kw}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Tailored Resume Notes */}

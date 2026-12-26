@@ -30,6 +30,10 @@ export function computeContactMetrics(contacts: HrContact[]) {
   let sentCount = 0;
   let draftCount = 0;
   let failedCount = 0;
+  let repliedCount = 0;
+  let interviewCount = 0;
+  let bouncedCount = 0;
+  let followUpDueCount = 0;
 
   for (const c of contacts) {
     const email = normalizeEmail(c.hrEmail);
@@ -37,8 +41,13 @@ export function computeContactMetrics(contacts: HrContact[]) {
     const company = c.companyName.trim().toLowerCase();
     if (company) uniqueCompanies.add(company);
 
-    if (c.status === "Sent") sentCount++;
-    else if (c.status === "Failed") failedCount++;
+    if (c.status === "Sent") {
+      sentCount++;
+      if (isFollowUpDue(c)) followUpDueCount++;
+    } else if (c.status === "Failed") failedCount++;
+    else if (c.status === "Replied") repliedCount++;
+    else if (c.status === "Interview") interviewCount++;
+    else if (c.status === "Bounced") bouncedCount++;
     else draftCount++;
   }
 
@@ -56,7 +65,26 @@ export function computeContactMetrics(contacts: HrContact[]) {
     sentCount,
     draftCount,
     failedCount,
+    repliedCount,
+    interviewCount,
+    bouncedCount,
+    followUpDueCount,
   };
+}
+
+export function getDaysSinceSent(sentAt: string): number | null {
+  if (!sentAt?.trim()) return null;
+  const parsed = Date.parse(sentAt);
+  if (Number.isNaN(parsed)) return null;
+  const diffMs = Date.now() - parsed;
+  if (diffMs < 0) return 0;
+  return Math.floor(diffMs / (24 * 60 * 60 * 1000));
+}
+
+export function isFollowUpDue(contact: HrContact): boolean {
+  if (contact.status !== "Sent") return false;
+  const days = getDaysSinceSent(contact.sentAt);
+  return days !== null && days >= 7;
 }
 
 function getColumnValue(
@@ -79,6 +107,9 @@ function getColumnValue(
 function parseStatus(raw: string): ContactStatus {
   const lower = raw.trim().toLowerCase();
   if (lower === "sent") return "Sent";
+  if (lower === "replied") return "Replied";
+  if (lower === "interview") return "Interview";
+  if (lower === "bounced") return "Bounced";
   if (lower === "failed") return "Failed";
   if (lower === "sending") return "Sending";
   return "Draft";
@@ -292,6 +323,9 @@ export function exportContactsToExcel(
     { Metric: "Total Contact Rows", Value: metrics.totalRows },
     { Metric: "Duplicate Emails Detected", Value: metrics.duplicateEmailCount },
     { Metric: "Emails Sent", Value: metrics.sentCount },
+    { Metric: "Replied", Value: metrics.repliedCount },
+    { Metric: "Interview", Value: metrics.interviewCount },
+    { Metric: "Bounced", Value: metrics.bouncedCount },
     { Metric: "Draft / Pending", Value: metrics.draftCount },
     { Metric: "Failed", Value: metrics.failedCount },
     { Metric: "Last Exported At", Value: new Date().toISOString() },

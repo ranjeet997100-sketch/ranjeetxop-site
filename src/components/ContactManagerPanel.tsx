@@ -1,18 +1,29 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  FormEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  ClipboardList,
+  Clock,
   Download,
   FileCheck2,
   FileSpreadsheet,
   Filter,
+  Linkedin,
   Loader2,
   Mail,
   Plus,
   RefreshCw,
+  Reply,
   Search,
   Send,
   Sparkles,
@@ -20,11 +31,14 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import PasteReplyModal from "@/components/PasteReplyModal";
 import {
   computeContactMetrics,
   computeDuplicateEmailSet,
   DEFAULT_EXCEL_FILENAME,
   exportContactsToExcel,
+  getDaysSinceSent,
+  isFollowUpDue,
   normalizeEmail,
   parseContactsFile,
 } from "@/lib/excel";
@@ -36,6 +50,45 @@ import {
   ImportedSummaryMetrics,
   SavedTailoredResumeMeta,
 } from "@/lib/types";
+
+type StatusFilterOption =
+  | "ALL"
+  | "Draft"
+  | "Sent"
+  | "FOLLOW_UP_DUE"
+  | "Replied"
+  | "Interview"
+  | "Bounced"
+  | "Failed"
+  | "DUPLICATES";
+
+const INLINE_STATUS_OPTIONS: ContactStatus[] = [
+  "Draft",
+  "Sent",
+  "Replied",
+  "Interview",
+  "Bounced",
+  "Failed",
+];
+
+function getStatusSelectClasses(status: ContactStatus): string {
+  switch (status) {
+    case "Sent":
+      return "bg-emerald-100 text-emerald-800 border-emerald-200";
+    case "Replied":
+      return "bg-sky-100 text-sky-800 border-sky-200";
+    case "Interview":
+      return "bg-violet-100 text-violet-800 border-violet-200";
+    case "Bounced":
+      return "bg-amber-100 text-amber-900 border-amber-200";
+    case "Failed":
+      return "bg-rose-100 text-rose-800 border-rose-200";
+    case "Sending":
+      return "bg-indigo-100 text-indigo-800 border-indigo-200";
+    default:
+      return "bg-slate-100 text-slate-700 border-slate-200";
+  }
+}
 
 interface ContactManagerPanelProps {
   contacts: HrContact[];
@@ -54,8 +107,16 @@ interface ContactManagerPanelProps {
   tailoredResumes: SavedTailoredResumeMeta[];
   onSelectContact: (contact: HrContact) => void;
   onComposeContact: (contact: HrContact) => void;
+  onFollowUpContact: (contact: HrContact) => void;
   onTailorForContact: (contact: HrContact) => void;
   onOpenBatchTailor: () => void;
+  onOpenBulkSend: () => void;
+  onUpdateContactStatus: (
+    id: string,
+    status: ContactStatus,
+    sentAt?: string,
+    lastError?: string
+  ) => void;
 }
 
 export default function ContactManagerPanel({
@@ -73,20 +134,22 @@ export default function ContactManagerPanel({
   tailoredResumes,
   onSelectContact,
   onComposeContact,
+  onFollowUpContact,
   onTailorForContact,
   onOpenBatchTailor,
+  onOpenBulkSend,
+  onUpdateContactStatus,
 }: ContactManagerPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadMode, setUploadMode] = useState<"replace" | "append">("replace");
   const [search, setSearch] = useState("");
   const [locationFilter, setLocationFilter] = useState<string>("ALL");
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
-  const [statusFilter, setStatusFilter] = useState<
-    ContactStatus | "ALL" | "DUPLICATES"
-  >("ALL");
+  const [statusFilter, setStatusFilter] = useState<StatusFilterOption>("ALL");
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [pasteReplyOpen, setPasteReplyOpen] = useState(false);
 
   // Quick-add form state
   const [newCompany, setNewCompany] = useState("");
@@ -137,7 +200,8 @@ export default function ContactManagerPanel({
     const q = search.trim().toLowerCase();
     return contacts.filter((c) => {
       if (q) {
-        const hay = `${c.companyName} ${c.hrEmail} ${c.corporateOfficeLocation} ${c.role} ${c.category}`.toLowerCase();
+        const hay =
+          `${c.companyName} ${c.hrEmail} ${c.corporateOfficeLocation} ${c.role} ${c.category}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       if (
@@ -151,6 +215,8 @@ export default function ContactManagerPanel({
       }
       if (statusFilter === "DUPLICATES") {
         if (!duplicateEmails.has(normalizeEmail(c.hrEmail))) return false;
+      } else if (statusFilter === "FOLLOW_UP_DUE") {
+        if (!isFollowUpDue(c)) return false;
       } else if (statusFilter !== "ALL" && c.status !== statusFilter) {
         return false;
       }
@@ -205,15 +271,16 @@ export default function ContactManagerPanel({
     try {
       const parsed = await parseContactsFile(file);
       if (uploadMode === "append") {
-        setContacts((prev) => {
-          const combined = [...prev, ...parsed.contacts].map((c, idx) => ({
+        setContacts((prev) =>
+          [...prev, ...parsed.contacts].map((c, idx) => ({
             ...c,
             sNo: idx + 1,
-          }));
-          return combined;
-        });
+          }))
+        );
         setImportNotice(
-          `Appended ${parsed.contacts.length} contact${parsed.contacts.length === 1 ? "" : "s"} from "${file.name}".`
+          `Appended ${parsed.contacts.length} contact${
+            parsed.contacts.length === 1 ? "" : "s"
+          } from "${file.name}".`
         );
       } else {
         setContacts(parsed.contacts);
@@ -225,7 +292,9 @@ export default function ContactManagerPanel({
         const first = parsed.contacts[0];
         if (first) onSelectContact(first);
         setImportNotice(
-          `Imported ${parsed.contacts.length} contact${parsed.contacts.length === 1 ? "" : "s"} from sheet "${parsed.sourceSheetName}" (${file.name}).`
+          `Imported ${parsed.contacts.length} contact${
+            parsed.contacts.length === 1 ? "" : "s"
+          } from sheet "${parsed.sourceSheetName}" (${file.name}).`
         );
       }
     } catch (err) {
@@ -352,14 +421,15 @@ export default function ContactManagerPanel({
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Sent</span>
+            <span>Sent &amp; Replies</span>
             <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
           </div>
           <p className="mt-1.5 font-mono text-2xl font-bold text-emerald-700 tabular-nums">
             {metrics.sentCount}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500">
-            Drafts: {metrics.draftCount} · Failed: {metrics.failedCount}
+            Replied: {metrics.repliedCount + metrics.interviewCount} · Bounced:{" "}
+            {metrics.bouncedCount}
           </p>
         </div>
 
@@ -378,10 +448,10 @@ export default function ContactManagerPanel({
 
         <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs sm:col-span-1">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Duplicate Emails</span>
-            <AlertTriangle
+            <span>Follow-up Due</span>
+            <Clock
               className={`h-3.5 w-3.5 ${
-                metrics.duplicateEmailCount > 0
+                metrics.followUpDueCount > 0
                   ? "text-amber-500"
                   : "text-slate-400"
               }`}
@@ -389,12 +459,12 @@ export default function ContactManagerPanel({
           </div>
           <p
             className={`mt-1.5 font-mono text-2xl font-bold tabular-nums ${
-              metrics.duplicateEmailCount > 0
+              metrics.followUpDueCount > 0
                 ? "text-amber-700"
                 : "text-slate-950"
             }`}
           >
-            {metrics.duplicateEmailCount}
+            {metrics.followUpDueCount}
           </p>
           <p className="mt-0.5 text-[11px] text-slate-500">
             Showing {filteredContacts.length} of {metrics.totalRows}
@@ -412,7 +482,7 @@ export default function ContactManagerPanel({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search company, HR email, location, role..."
+              placeholder="Search company, location, role, category..."
               className="w-full rounded-xl border border-slate-300 bg-slate-50/70 py-2 pl-9 pr-8 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
             />
             {search && (
@@ -436,6 +506,15 @@ export default function ContactManagerPanel({
               onChange={handleFileUpload}
               className="hidden"
             />
+            <button
+              type="button"
+              onClick={() => setPasteReplyOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100"
+            >
+              <ClipboardList className="h-3.5 w-3.5 text-indigo-600" />
+              Mark Status / Paste Reply
+            </button>
+
             <button
               type="button"
               onClick={() => triggerUpload("replace")}
@@ -482,7 +561,9 @@ export default function ContactManagerPanel({
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-600 transition-colors hover:bg-slate-100 disabled:opacity-50"
             >
               <RefreshCw
-                className={`h-3.5 w-3.5 ${loadingDefaultData ? "animate-spin" : ""}`}
+                className={`h-3.5 w-3.5 ${
+                  loadingDefaultData ? "animate-spin" : ""
+                }`}
               />
               Default List
             </button>
@@ -507,7 +588,15 @@ export default function ContactManagerPanel({
               {checkedContactIds.length} contact
               {checkedContactIds.length === 1 ? "" : "s"} selected
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenBulkSend}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-emerald-700"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Bulk Queue Send ({checkedContactIds.length})
+              </button>
               <button
                 type="button"
                 onClick={onOpenBatchTailor}
@@ -630,26 +719,46 @@ export default function ContactManagerPanel({
               <Filter className="h-3 w-3" />
               Status:
             </span>
-            {(["ALL", "Draft", "Sent", "Failed", "DUPLICATES"] as const).map(
-              (st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                    statusFilter === st
-                      ? "bg-slate-950 text-white"
+            {(
+              [
+                { id: "ALL", label: "All" },
+                { id: "Draft", label: "Draft" },
+                { id: "Sent", label: "Sent" },
+                {
+                  id: "FOLLOW_UP_DUE",
+                  label: `Follow-up Due (${metrics.followUpDueCount})`,
+                },
+                { id: "Replied", label: `Replied (${metrics.repliedCount})` },
+                {
+                  id: "Interview",
+                  label: `Interview (${metrics.interviewCount})`,
+                },
+                { id: "Bounced", label: `Bounced (${metrics.bouncedCount})` },
+                { id: "Failed", label: "Failed" },
+                {
+                  id: "DUPLICATES",
+                  label: `Duplicates (${metrics.duplicateRowCount})`,
+                },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setStatusFilter(pill.id)}
+                className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                  statusFilter === pill.id
+                    ? pill.id === "FOLLOW_UP_DUE"
+                      ? "bg-amber-600 text-white"
+                      : "bg-slate-950 text-white"
+                    : pill.id === "FOLLOW_UP_DUE" &&
+                        metrics.followUpDueCount > 0
+                      ? "bg-amber-100 text-amber-900 hover:bg-amber-200"
                       : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                  }`}
-                >
-                  {st === "ALL"
-                    ? "All"
-                    : st === "DUPLICATES"
-                      ? `Duplicates (${metrics.duplicateRowCount})`
-                      : st}
-                </button>
-              )
-            )}
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
           </div>
 
           {/* Location Filter Chips */}
@@ -764,7 +873,8 @@ export default function ContactManagerPanel({
               <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800">
                 sent_job_applications_hr_contacts.xlsx
               </code>{" "}
-              dataset or upload your own <code className="font-mono text-xs">.xlsx</code> /{" "}
+              dataset or upload your own{" "}
+              <code className="font-mono text-xs">.xlsx</code> /{" "}
               <code className="font-mono text-xs">.csv</code> file.
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2.5">
@@ -788,7 +898,7 @@ export default function ContactManagerPanel({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1020px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[1100px] border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <th className="w-10 px-3 py-3">
@@ -800,14 +910,14 @@ export default function ContactManagerPanel({
                       className="h-3.5 w-3.5 rounded border-slate-300 text-slate-950 focus:ring-slate-900"
                     />
                   </th>
-                  <th className="w-14 px-2 py-3">S.No.</th>
+                  <th className="w-12 px-2 py-3">S.No.</th>
                   <th className="px-3 py-3">Company Name</th>
                   <th className="px-3 py-3">HR Email</th>
                   <th className="px-3 py-3">Corporate Office Location</th>
-                  <th className="w-40 px-3 py-3">Role</th>
-                  <th className="w-36 px-3 py-3">Category</th>
-                  <th className="w-32 px-3 py-3">Status</th>
-                  <th className="w-36 px-3 py-3 text-right">Actions</th>
+                  <th className="w-36 px-3 py-3">Role</th>
+                  <th className="w-32 px-3 py-3">Category</th>
+                  <th className="w-40 px-3 py-3">Status</th>
+                  <th className="w-44 px-3 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -822,6 +932,16 @@ export default function ContactManagerPanel({
                     tailoredCompanyKeys.has(
                       `co:${contact.companyName.trim().toLowerCase()}`
                     );
+                  const daysSinceSent =
+                    contact.status === "Sent"
+                      ? getDaysSinceSent(contact.sentAt)
+                      : null;
+                  const followUpDue =
+                    daysSinceSent !== null && daysSinceSent >= 7;
+
+                  const linkedInUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(
+                    `${contact.companyName} (HR OR Recruiter OR "Talent Acquisition")`
+                  )}`;
 
                   return (
                     <tr
@@ -858,7 +978,7 @@ export default function ContactManagerPanel({
                           <span>{contact.companyName || "—"}</span>
                           {hasTailoredResume && (
                             <span
-                              title="Tailored resume saved & ready to auto-attach"
+                              title="Prepared renamed resume ready to auto-attach"
                               className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
                             >
                               <FileCheck2 className="h-2.5 w-2.5" />
@@ -915,39 +1035,94 @@ export default function ContactManagerPanel({
                           className="w-full rounded-lg border border-transparent bg-transparent px-2 py-1 text-xs text-slate-800 placeholder:text-slate-400 hover:border-slate-200 hover:bg-white focus:border-slate-400 focus:bg-white focus:outline-none"
                         />
                       </td>
-                      <td className="px-3 py-2.5">
-                        <span
-                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                            contact.status === "Sent"
-                              ? "bg-emerald-100 text-emerald-800"
-                              : contact.status === "Failed"
-                                ? "bg-rose-100 text-rose-800"
-                                : contact.status === "Sending"
-                                  ? "bg-indigo-100 text-indigo-800"
-                                  : "bg-slate-100 text-slate-700"
-                          }`}
-                        >
-                          {contact.status}
-                        </span>
+                      <td
+                        className="px-3 py-2"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            aria-label={`Status for ${contact.companyName}`}
+                            value={
+                              contact.status === "Sending"
+                                ? "Sent"
+                                : contact.status
+                            }
+                            onChange={(e) => {
+                              const nextStatus = e.target
+                                .value as ContactStatus;
+                              onUpdateContactStatus(
+                                contact.id,
+                                nextStatus,
+                                nextStatus === "Sent" && !contact.sentAt
+                                  ? new Date().toISOString()
+                                  : contact.sentAt,
+                                nextStatus === "Failed" ||
+                                  nextStatus === "Bounced"
+                                  ? contact.lastError
+                                  : ""
+                              );
+                            }}
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold focus:outline-none ${getStatusSelectClasses(
+                              contact.status
+                            )}`}
+                          >
+                            {INLINE_STATUS_OPTIONS.map((st) => (
+                              <option
+                                key={st}
+                                value={st}
+                                className="bg-white text-slate-900"
+                              >
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+
+                          {followUpDue && (
+                            <span
+                              title={`Sent ${daysSinceSent} days ago — follow-up recommended`}
+                              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                daysSinceSent >= 14
+                                  ? "bg-rose-100 text-rose-800"
+                                  : "bg-amber-100 text-amber-900"
+                              }`}
+                            >
+                              {daysSinceSent >= 14 ? "14d+" : "7d+"}
+                            </span>
+                          )}
+                        </div>
+
                         {contact.sentAt && (
                           <p className="mt-0.5 font-mono text-[10px] text-slate-400">
                             {new Date(contact.sentAt).toLocaleDateString()}
                           </p>
                         )}
-                        {contact.status === "Failed" && contact.lastError && (
-                          <p
-                            title={contact.lastError}
-                            className="mt-0.5 max-w-[140px] truncate text-[10px] text-rose-600"
-                          >
-                            {contact.lastError}
-                          </p>
-                        )}
+                        {(contact.status === "Failed" ||
+                          contact.status === "Bounced") &&
+                          contact.lastError && (
+                            <p
+                              title={contact.lastError}
+                              className="mt-0.5 max-w-[140px] truncate text-[10px] text-rose-600"
+                            >
+                              {contact.lastError}
+                            </p>
+                          )}
                       </td>
                       <td
                         className="px-3 py-2.5 text-right"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="inline-flex items-center gap-1">
+                          {followUpDue && (
+                            <button
+                              type="button"
+                              onClick={() => onFollowUpContact(contact)}
+                              title="Send polite Follow-up email"
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                            >
+                              <Reply className="h-3 w-3" />
+                              Follow-up
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onTailorForContact(contact)}
@@ -964,6 +1139,15 @@ export default function ContactManagerPanel({
                           >
                             <Send className="h-3.5 w-3.5" />
                           </button>
+                          <a
+                            href={linkedInUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Find HR / Recruiters on LinkedIn"
+                            className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-sky-700 hover:border-sky-300 hover:bg-sky-50"
+                          >
+                            <Linkedin className="h-3.5 w-3.5" />
+                          </a>
                           <button
                             type="button"
                             onClick={() => handleDeleteContact(contact.id)}
@@ -999,6 +1183,15 @@ export default function ContactManagerPanel({
           </div>
         )}
       </div>
+
+      <PasteReplyModal
+        open={pasteReplyOpen}
+        onClose={() => setPasteReplyOpen(false)}
+        contacts={contacts}
+        onApplyStatus={(id, status, note) =>
+          onUpdateContactStatus(id, status, undefined, note)
+        }
+      />
     </div>
   );
 }

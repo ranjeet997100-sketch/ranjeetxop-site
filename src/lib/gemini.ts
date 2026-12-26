@@ -110,6 +110,8 @@ export interface DeterministicEmailParams {
   defaultRole?: string;
   resumeSummary?: string;
   skills?: string[];
+  previousSentDate?: string;
+  previousRole?: string;
 }
 
 /**
@@ -155,10 +157,25 @@ export function buildDeterministicOutreachEmail(
 
   const subject =
     params.tone === "Follow-up"
-      ? `Follow-up: Application for ${role} at ${company}`
+      ? `Follow-up: Application for ${params.previousRole?.trim() || role} at ${company}`
       : `Application for ${role} – ${company}${
           params.senderName?.trim() ? ` | ${params.senderName.trim()}` : ""
         }`;
+
+  if (params.tone === "Follow-up" && params.previousSentDate?.trim()) {
+    const prevRole = params.previousRole?.trim() || role;
+    const body = sanitizePlainTextEmailBody(
+      [
+        `Hello ${greetingName},\nHope you are doing well.`,
+        `I am writing to politely follow up on my earlier application sent on ${params.previousSentDate.trim()} for the ${prevRole} role at ${company}.`,
+        summaryParagraph,
+        `I have re-attached my resume for your quick reference. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${company}.`,
+        `Hoping to hear from you soon.`,
+        `Warm Regards,\n${fullName}`,
+      ].join("\n\n")
+    );
+    return { subject, body };
+  }
 
   const body = sanitizePlainTextEmailBody(
     [

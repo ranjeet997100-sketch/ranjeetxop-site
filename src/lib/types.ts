@@ -1,4 +1,18 @@
-export type ContactStatus = "Draft" | "Sending" | "Sent" | "Failed";
+export type ContactStatus =
+  | "Draft"
+  | "Sending"
+  | "Sent"
+  | "Failed"
+  | "Replied"
+  | "Interview"
+  | "Bounced";
+
+export interface JdMatchResult {
+  matchScore: number;
+  matchedKeywords: string[];
+  missingKeywords: string[];
+  verdict: string;
+}
 
 export type EmailTone = "Formal" | "Concise" | "Follow-up";
 

@@ -24,6 +24,8 @@ interface GenerateEmailRequest {
   senderName?: string;
   defaultRole?: string;
   skills?: string[];
+  previousSentDate?: string;
+  previousRole?: string;
 }
 
 const EMAIL_RESPONSE_SCHEMA = {
@@ -64,6 +66,8 @@ export async function POST(req: NextRequest) {
     const senderName = body.senderName?.trim() ?? "";
     const defaultRole = body.defaultRole?.trim() ?? "";
     const skills = Array.isArray(body.skills) ? body.skills : [];
+    const previousSentDate = body.previousSentDate?.trim() ?? "";
+    const previousRole = body.previousRole?.trim() ?? "";
 
     if (!companyName) {
       return NextResponse.json(
@@ -82,6 +86,8 @@ export async function POST(req: NextRequest) {
       defaultRole,
       resumeSummary: resumeSummary || tailoredNotes,
       skills,
+      previousSentDate,
+      previousRole,
     });
 
     if (!process.env.GEMINI_API_KEY?.trim()) {
@@ -89,10 +95,16 @@ export async function POST(req: NextRequest) {
     }
 
     const targetRoleLabel =
-      role || defaultRole || (category ? `${category} role` : "relevant open roles");
+      previousRole ||
+      role ||
+      defaultRole ||
+      (category ? `${category} role` : "relevant open roles");
 
-    const toneNote =
-      tone === "Follow-up"
+    const isDatedFollowUp = tone === "Follow-up" && Boolean(previousSentDate);
+
+    const toneNote = isDatedFollowUp
+      ? `Write a concise, polite follow-up bump explicitly referencing the earlier application sent on ${previousSentDate} for ${targetRoleLabel} at ${companyName}.`
+      : tone === "Follow-up"
         ? "Keep the exact structure and blank lines below, adjusting the candidacy line gently to politely follow up on your application."
         : tone === "Concise"
           ? "Keep the middle paragraph extra crisp (2-3 concise sentences)."
@@ -102,6 +114,8 @@ export async function POST(req: NextRequest) {
       `HR Greeting Name: ${hrFirstName}`,
       `Company Name: ${companyName}`,
       `Target Role: ${targetRoleLabel}`,
+      previousSentDate ? `Previous Application Sent Date: ${previousSentDate}` : "",
+      previousRole ? `Previous Role Applied For: ${previousRole}` : "",
       category ? `Domain / Category: ${category}` : "",
       location ? `Office Location: ${location}` : "",
       `Candidate Full Name: ${senderName || "Extract exact full name from resume"}`,
@@ -124,33 +138,58 @@ export async function POST(req: NextRequest) {
       .filter(Boolean)
       .join("\n");
 
-    const systemInstruction = [
-      "You draft polite, direct, concise plain-text HR outreach emails.",
-      "STRICT PARAGRAPH SPACING & TEMPLATE RULE: The `body` MUST follow this EXACT layout with blank lines (\\n\\n) separating each paragraph block:",
-      "",
-      `Hello ${hrFirstName},`,
-      "Hope you are doing well.",
-      "",
-      "I am a {student/professional headline extracted strictly from the resume, e.g., PGDM in FinTech student at Delhi School of Business}.",
-      "",
-      `I wish to propose my candidacy for ${targetRoleLabel} at ${companyName}.`,
-      "",
-      "{2-4 concise sentences grounded strictly in the uploaded resume covering experience with real company names, certifications, and key achievements — ZERO fabrication.}",
-      "",
-      `Here’s my resume. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${companyName}.`,
-      "",
-      "Hoping to hear from you soon.",
-      "",
-      "Warm Regards,",
-      "{Candidate Full Name}",
-      "",
-      "CRITICAL FORMATTING RULES:",
-      "- Keep exact blank lines (\\n\\n) between paragraphs as shown above. Never merge paragraphs into one wall of text.",
-      "- Plain text ONLY. NO Markdown bolding (**), NO italics, NO bullet symbols (* or - or •).",
-      "- NEVER include any 'Do's / Don'ts' tips, notes, or meta commentary.",
-      "- NEVER fabricate degrees, institutions, companies, certifications, or metrics that are not present in the uploaded resume.",
-      "- Return valid JSON matching the schema.",
-    ].join("\n");
+    const systemInstruction = isDatedFollowUp
+      ? [
+          "You draft polite, direct, concise plain-text HR follow-up emails.",
+          "STRICT PARAGRAPH SPACING & TEMPLATE RULE: The `body` MUST follow this EXACT layout with blank lines (\\n\\n) separating each paragraph block:",
+          "",
+          `Hello ${hrFirstName},`,
+          "Hope you are doing well.",
+          "",
+          `I am writing to politely follow up on my earlier application sent on ${previousSentDate} for the ${targetRoleLabel} role at ${companyName}.`,
+          "",
+          "{1-2 concise sentences grounded strictly in the uploaded resume reiterating key relevant experience, certifications, and enthusiasm — ZERO fabrication.}",
+          "",
+          `I have re-attached my resume for your quick reference. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${companyName}.`,
+          "",
+          "Hoping to hear from you soon.",
+          "",
+          "Warm Regards,",
+          "{Candidate Full Name}",
+          "",
+          "CRITICAL FORMATTING RULES:",
+          "- Keep exact blank lines (\\n\\n) between paragraphs as shown above.",
+          "- Plain text ONLY. NO Markdown bolding (**), NO italics, NO bullet symbols (* or - or •).",
+          "- NEVER include Do's/Don'ts tips or meta commentary.",
+          "- Return valid JSON matching the schema.",
+        ].join("\n")
+      : [
+          "You draft polite, direct, concise plain-text HR outreach emails.",
+          "STRICT PARAGRAPH SPACING & TEMPLATE RULE: The `body` MUST follow this EXACT layout with blank lines (\\n\\n) separating each paragraph block:",
+          "",
+          `Hello ${hrFirstName},`,
+          "Hope you are doing well.",
+          "",
+          "I am a {student/professional headline extracted strictly from the resume, e.g., PGDM in FinTech student at Delhi School of Business}.",
+          "",
+          `I wish to propose my candidacy for ${targetRoleLabel} at ${companyName}.`,
+          "",
+          "{2-4 concise sentences grounded strictly in the uploaded resume covering experience with real company names, certifications, and key achievements — ZERO fabrication.}",
+          "",
+          `Here’s my resume. If you find me a deserving candidate, I would be glad to talk more about how I can contribute to ${companyName}.`,
+          "",
+          "Hoping to hear from you soon.",
+          "",
+          "Warm Regards,",
+          "{Candidate Full Name}",
+          "",
+          "CRITICAL FORMATTING RULES:",
+          "- Keep exact blank lines (\\n\\n) between paragraphs as shown above. Never merge paragraphs into one wall of text.",
+          "- Plain text ONLY. NO Markdown bolding (**), NO italics, NO bullet symbols (* or - or •).",
+          "- NEVER include any 'Do's / Don'ts' tips, notes, or meta commentary.",
+          "- NEVER fabricate degrees, institutions, companies, certifications, or metrics that are not present in the uploaded resume.",
+          "- Return valid JSON matching the schema.",
+        ].join("\n");
 
     try {
       const ai = getGeminiClient();
