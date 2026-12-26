@@ -41,6 +41,29 @@ export interface TailoredResumeResult {
   outreachHighlights: string;
 }
 
+export interface PdfSkillsAnchor {
+  pageIndex: number;
+  contentX: number;
+  contentRightX: number;
+  lastLineY: number;
+  nextSectionTopY: number | null;
+  availableGapPt: number;
+  fontSize: number;
+  isTwoColumn: boolean;
+}
+
+export interface PdfLayoutInfo {
+  pageCount: number;
+  lastPageIndex: number;
+  pageWidth: number;
+  pageHeight: number;
+  leftMargin: number;
+  rightMargin: number;
+  lowestTextY: number;
+  medianFontSize: number;
+  skillsAnchor: PdfSkillsAnchor | null;
+}
+
 export interface StoredBaseResumeMeta {
   fileName: string;
   format: BaseResumeFormat;
@@ -48,6 +71,7 @@ export interface StoredBaseResumeMeta {
   text: string;
   uploadedAt: string;
   sizeBytes: number;
+  pdfLayout?: PdfLayoutInfo | null;
 }
 
 export interface SavedTailoredResumeMeta {

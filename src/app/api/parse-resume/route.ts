@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import mammoth from "mammoth";
-import { extractText } from "unpdf";
 import { requireApiAuth } from "@/lib/auth";
 import { splitFullName } from "@/lib/format";
 import {
@@ -8,7 +7,8 @@ import {
   GEMINI_MODEL,
   getGeminiClient,
 } from "@/lib/gemini";
-import { UserResumeProfile } from "@/lib/types";
+import { analyzePdfResume } from "@/lib/pdfLayout";
+import { PdfLayoutInfo, UserResumeProfile } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -38,7 +38,7 @@ const PROFILE_SCHEMA = {
       type: "array",
       items: { type: "string" },
       description:
-        "List of skills currently present in the resume's Skills / Core Competencies section.",
+        "List of skills currently present in the resume's Skills / Certifications & Skills section.",
     },
     summary: {
       type: "string",
@@ -66,18 +66,26 @@ function extractProfileWithRegex(
     .map((l) => l.trim())
     .filter(Boolean);
 
-  // Best-effort full name from first clean header line (avoiding email/phone/URLs)
   let fullName = "";
   for (const line of lines.slice(0, 6)) {
+    // Handle header lines like "RANJEET SHARMA E-Mail: ..."
+    const beforeEmail = line.split(/\bE-?Mail\b|\bEmail\b|\|/i)[0].trim();
     if (
-      line.length >= 3 &&
-      line.length <= 50 &&
-      !line.includes("@") &&
-      !/https?:\/\//i.test(line) &&
-      !/\d{5,}/.test(line) &&
-      /^[a-zA-Z][a-zA-Z\s.'-]+$/.test(line)
+      beforeEmail.length >= 3 &&
+      beforeEmail.length <= 45 &&
+      !beforeEmail.includes("@") &&
+      !/https?:\/\//i.test(beforeEmail) &&
+      !/\d{4,}/.test(beforeEmail) &&
+      /^[a-zA-Z][a-zA-Z\s.'-]+$/.test(beforeEmail)
     ) {
-      fullName = line;
+      fullName = beforeEmail
+        .split(/\s+/)
+        .map((w) =>
+          w === w.toUpperCase()
+            ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
+            : w
+        )
+        .join(" ");
       break;
     }
   }
@@ -85,6 +93,7 @@ function extractProfileWithRegex(
   if (!fullName) {
     const baseFromFile = fileName
       .replace(/\.[^.]+$/, "")
+      .replace(/\(\d+\)/g, "")
       .replace(/[_-]+/g, " ")
       .replace(/\b(resume|cv|updated|final)\b/gi, "")
       .trim();
@@ -95,11 +104,10 @@ function extractProfileWithRegex(
 
   const { firstName, lastName } = splitFullName(fullName);
 
-  // Extract skills from Skills section if present
   const skillsHeadingRegex =
-    /^(?:skills|core competencies|key skills|technical skills|competencies|proficiencies|skills\s*&\s*tools)\b/i;
+    /\b(?:certifications\s*&\s*skills|skills|core competencies|key skills|technical skills|competencies|proficiencies)\b/i;
   const sectionStopRegex =
-    /^(?:experience|work experience|professional experience|education|projects|certifications|achievements|awards|internships|languages|summary|profile)\b/i;
+    /^(?:projects|experience|work experience|professional background|education|academic history|achievements|awards|languages)\b/i;
 
   const skills: string[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -127,23 +135,20 @@ function extractProfileWithRegex(
     break;
   }
 
-  // Infer a default role headline from line 2 or 3 if it looks like a title
   let defaultRole = "";
-  for (const line of lines.slice(1, 5)) {
+  for (const line of lines.slice(1, 10)) {
     if (
-      line !== fullName &&
-      line.length >= 4 &&
-      line.length <= 65 &&
-      !line.includes("@") &&
-      !/\d{6,}/.test(line) &&
-      !/^(?:summary|profile|objective|education|experience|skills)$/i.test(line)
+      line.includes("|") &&
+      !/E-?Mail|Contact|Qualification|CGPA/i.test(line)
     ) {
-      defaultRole = line;
-      break;
+      const firstSegment = line.split("|")[0].trim();
+      if (firstSegment.length >= 4 && firstSegment.length <= 45) {
+        defaultRole = firstSegment;
+        break;
+      }
     }
   }
 
-  // Extract a short summary snippet
   const summaryLines = lines
     .slice(1, 7)
     .filter((l) => l.length > 35 && !l.includes("@"))
@@ -200,14 +205,26 @@ async function extractProfileWithGeminiOrFallback(
 
     const fullName = (parsed.fullName || regexFallback.fullName || "").trim();
     const split = splitFullName(fullName);
-    const firstName = (parsed.firstName || split.firstName || regexFallback.firstName).trim();
-    const lastName = (parsed.lastName || split.lastName || regexFallback.lastName).trim();
+    const firstName = (
+      parsed.firstName ||
+      split.firstName ||
+      regexFallback.firstName
+    ).trim();
+    const lastName = (
+      parsed.lastName ||
+      split.lastName ||
+      regexFallback.lastName
+    ).trim();
 
     return {
       firstName,
       lastName,
       fullName: fullName || [firstName, lastName].filter(Boolean).join(" "),
-      defaultRole: (parsed.defaultRole || regexFallback.defaultRole || "").trim(),
+      defaultRole: (
+        parsed.defaultRole ||
+        regexFallback.defaultRole ||
+        ""
+      ).trim(),
       skills:
         Array.isArray(parsed.skills) && parsed.skills.length > 0
           ? parsed.skills.map((s) => s.trim()).filter(Boolean).slice(0, 25)
@@ -248,15 +265,13 @@ export async function POST(req: NextRequest) {
 
     let extractedText = "";
     let format: "pdf" | "docx" | "txt" = "txt";
+    let pdfLayout: PdfLayoutInfo | null = null;
 
     if (lowerName.endsWith(".pdf") || file.type === "application/pdf") {
       format = "pdf";
-      const parsed = await extractText(new Uint8Array(arrayBuffer), {
-        mergePages: true,
-      });
-      extractedText = (
-        Array.isArray(parsed.text) ? parsed.text.join("\n") : parsed.text ?? ""
-      ).trim();
+      const analyzed = await analyzePdfResume(new Uint8Array(arrayBuffer));
+      extractedText = analyzed.text;
+      pdfLayout = analyzed.layout;
     } else if (
       lowerName.endsWith(".docx") ||
       file.type ===
@@ -298,6 +313,7 @@ export async function POST(req: NextRequest) {
       format,
       text: extractedText,
       profile,
+      pdfLayout,
     });
   } catch (err) {
     const message =

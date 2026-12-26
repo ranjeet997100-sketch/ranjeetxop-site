@@ -33,6 +33,7 @@ import {
 import {
   buildTailoredRecordId,
   deleteTailoredResume,
+  loadBaseResume,
   loadTailoredResumeBytes,
   saveBaseResume,
   saveTailoredResume,
@@ -41,6 +42,7 @@ import {
 import {
   BaseResumeFormat,
   HrContact,
+  PdfLayoutInfo,
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
   TailoredResumeResult,
@@ -169,6 +171,7 @@ export default function ResumeTailorPanel({
         fileName?: string;
         format?: BaseResumeFormat;
         profile?: UserResumeProfile;
+        pdfLayout?: PdfLayoutInfo | null;
         error?: string;
       };
 
@@ -191,6 +194,7 @@ export default function ResumeTailorPanel({
           text: data.text,
           uploadedAt: new Date().toISOString(),
           sizeBytes: rawBytes.byteLength,
+          pdfLayout: data.pdfLayout ?? null,
         };
 
         // Ensure firstName/lastName fallback cleanly to Google profile name if resume header lacked a name
@@ -322,14 +326,69 @@ export default function ResumeTailorPanel({
       const firstName = userProfile?.firstName || fallbackName.firstName;
       const lastName = userProfile?.lastName || fallbackName.lastName;
 
+      // Ensure original binary bytes are present (reload from IndexedDB if needed)
+      let resolvedBaseBytes = baseResumeBytes;
+      if (
+        (baseResumeMeta.format === "pdf" || baseResumeMeta.format === "docx") &&
+        (!resolvedBaseBytes || resolvedBaseBytes.byteLength === 0)
+      ) {
+        const reloaded = await loadBaseResume(userKey);
+        if (reloaded.bytes && reloaded.bytes.byteLength > 0) {
+          resolvedBaseBytes = reloaded.bytes;
+          onBaseResumeUpdated(baseResumeMeta, reloaded.bytes);
+        }
+      }
+
+      // Ensure cached older PDFs also get exact coordinate layout detection before tailoring
+      let resolvedPdfLayout = baseResumeMeta.pdfLayout ?? null;
+      if (
+        baseResumeMeta.format === "pdf" &&
+        !resolvedPdfLayout &&
+        resolvedBaseBytes &&
+        resolvedBaseBytes.byteLength > 0
+      ) {
+        try {
+          const copy = new Uint8Array(resolvedBaseBytes.byteLength);
+          copy.set(resolvedBaseBytes);
+          const inspectForm = new FormData();
+          inspectForm.append(
+            "file",
+            new File([copy.buffer], baseResumeMeta.fileName, {
+              type: "application/pdf",
+            })
+          );
+          const inspectRes = await fetch("/api/inspect-pdf", {
+            method: "POST",
+            body: inspectForm,
+          });
+          if (inspectRes.ok) {
+            const inspectData = (await inspectRes.json()) as {
+              layout?: PdfLayoutInfo;
+            };
+            if (inspectData.layout) {
+              resolvedPdfLayout = inspectData.layout;
+              const updatedMeta: StoredBaseResumeMeta = {
+                ...baseResumeMeta,
+                pdfLayout: resolvedPdfLayout,
+              };
+              await saveBaseResume(userKey, updatedMeta, resolvedBaseBytes);
+              onBaseResumeUpdated(updatedMeta, resolvedBaseBytes);
+            }
+          }
+        } catch {
+          // Graceful fallback to bottom-of-page Option B if inspect fails
+        }
+      }
+
       const built = await buildCompanyTailoredResumeFile({
         firstName,
         lastName,
         companyName: contact.companyName,
         baseFormat: baseResumeMeta.format,
-        baseBytes: baseResumeBytes,
+        baseBytes: resolvedBaseBytes,
         baseResumeText: baseResumeMeta.text,
         tailor: data.result,
+        pdfLayout: resolvedPdfLayout,
       });
 
       const id = buildTailoredRecordId(userKey, contact.companyName);

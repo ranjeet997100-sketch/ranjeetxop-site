@@ -36,7 +36,7 @@ const SKILLS_ONLY_SCHEMA = {
       type: "array",
       items: { type: "string" },
       description:
-        "The 4 to 7 specific safe, transferable skills added or surfaced for this target company (e.g., KYC Documentation, Reconciliation, Financial Modeling, Excel Reporting, FinTech Operations, Client Onboarding).",
+        "4 to 6 crisp, clean, single-concept transferable skills relevant to this company's domain (e.g., 'Relative Valuation', 'KYC Documentation', 'Reconciliation', 'MIS Reporting', 'Excel Modeling', 'Regulatory Compliance') with NO leading/trailing commas, bullets, or periods.",
     },
     skillsRationale: {
       type: "string",
