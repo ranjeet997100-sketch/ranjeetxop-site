@@ -25,6 +25,7 @@ async function refreshGoogleAccessToken(token: JWT): Promise<JWT> {
       access_token?: string;
       expires_in?: number;
       refresh_token?: string;
+      scope?: string;
       error?: string;
     };
 
@@ -39,8 +40,10 @@ async function refreshGoogleAccessToken(token: JWT): Promise<JWT> {
       ...token,
       accessToken: refreshed.access_token,
       accessTokenExpires:
-        Date.now() + (refreshed.expires_in ? refreshed.expires_in * 1000 : 3600 * 1000),
+        Date.now() +
+        (refreshed.expires_in ? refreshed.expires_in * 1000 : 3600 * 1000),
       refreshToken: refreshed.refresh_token ?? token.refreshToken,
+      scope: refreshed.scope ?? token.scope,
       error: undefined,
     };
   } catch {
@@ -58,10 +61,11 @@ export const authOptions: NextAuthOptions = {
       clientSecret: process.env.GOOGLE_CLIENT_SECRET ?? "",
       authorization: {
         params: {
+          prompt: "select_account consent",
+          access_type: "offline",
+          response_type: "code",
           scope:
             "openid email profile https://www.googleapis.com/auth/gmail.send",
-          access_type: "offline",
-          prompt: "consent",
         },
       },
     }),
@@ -71,8 +75,8 @@ export const authOptions: NextAuthOptions = {
   },
   secret: process.env.NEXTAUTH_SECRET,
   callbacks: {
-    async jwt({ token, account, user }) {
-      // Initial Google OAuth sign-in
+    async jwt({ token, account, user, profile }) {
+      // Initial or fresh Google OAuth sign-in
       if (account) {
         return {
           ...token,
@@ -81,7 +85,8 @@ export const authOptions: NextAuthOptions = {
           accessTokenExpires: account.expires_at
             ? account.expires_at * 1000
             : Date.now() + 3600 * 1000,
-          email: user?.email ?? token.email,
+          scope: account.scope ?? token.scope,
+          email: user?.email ?? profile?.email ?? token.email,
           error: undefined,
         };
       }
@@ -101,13 +106,12 @@ export const authOptions: NextAuthOptions = {
     async session({ session, token }) {
       session.accessToken = token.accessToken;
       session.refreshToken = token.refreshToken;
+      session.scope = token.scope;
       session.error = token.error;
-      if (token.email) {
-        session.user = {
-          ...session.user,
-          email: token.email,
-        };
-      }
+      session.user = {
+        ...session.user,
+        email: token.email ?? session.user?.email ?? null,
+      };
       return session;
     },
   },

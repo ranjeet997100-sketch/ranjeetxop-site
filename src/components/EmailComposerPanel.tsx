@@ -61,11 +61,9 @@ export default function EmailComposerPanel({
   const { data: session, status: sessionStatus } = useSession();
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Real unmasked HR email stays strictly in state for /api/send-email
-  const [recipientEmail, setRecipientEmail] = useState(
-    selectedContact?.hrEmail ?? ""
-  );
-  const [editingCustomEmail, setEditingCustomEmail] = useState(false);
+  // Keep selected contact's real HR email strictly read-only in memory; customEmail always starts empty
+  const [useCustomEmail, setUseCustomEmail] = useState(false);
+  const [customEmail, setCustomEmail] = useState("");
   const [companyName, setCompanyName] = useState(
     selectedContact?.companyName ?? ""
   );
@@ -92,6 +90,19 @@ export default function EmailComposerPanel({
     session?.user?.email && session?.accessToken && !session?.error
   );
 
+  // Real destination email used strictly in memory when posting to /api/send-email
+  const effectiveRecipientEmail = useCustomEmail
+    ? customEmail.trim()
+    : selectedContact?.hrEmail?.trim() ?? "";
+
+  function handleConnectGoogle() {
+    void signIn(
+      "google",
+      { callbackUrl: window.location.href },
+      { prompt: "select_account consent" }
+    );
+  }
+
   // Locate matching saved tailored resume for the active company
   const matchingTailoredResume = useMemo(() => {
     const normCo = companyName.trim().toLowerCase();
@@ -108,8 +119,8 @@ export default function EmailComposerPanel({
   // Sync composer fields when selectedContact changes
   useEffect(() => {
     if (!selectedContact) return;
-    setRecipientEmail(selectedContact.hrEmail);
-    setEditingCustomEmail(false);
+    setUseCustomEmail(false);
+    setCustomEmail("");
     setCompanyName(selectedContact.companyName);
     setLocation(selectedContact.corporateOfficeLocation);
     setRole(selectedContact.role);
@@ -150,7 +161,7 @@ export default function EmailComposerPanel({
   }, [matchingTailoredResume, isAutoAttached]);
 
   async function handleGenerateEmail() {
-    if (!companyName.trim() && !recipientEmail.trim()) {
+    if (!companyName.trim() && !effectiveRecipientEmail) {
       setError("Please select a contact or enter a Company Name.");
       return;
     }
@@ -176,7 +187,7 @@ export default function EmailComposerPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           companyName,
-          hrEmail: maskEmail(recipientEmail),
+          hrEmail: maskEmail(effectiveRecipientEmail),
           corporateOfficeLocation: location,
           role,
           category,
@@ -230,7 +241,7 @@ export default function EmailComposerPanel({
   }
 
   async function handleSendEmail() {
-    if (!recipientEmail.trim() || !subject.trim() || !body.trim()) {
+    if (!effectiveRecipientEmail || !subject.trim() || !body.trim()) {
       setError(
         "Recipient HR email, subject, and body are all required to send."
       );
@@ -241,7 +252,7 @@ export default function EmailComposerPanel({
     setError(null);
     setSendSuccess(null);
 
-    if (selectedContact) {
+    if (selectedContact && !useCustomEmail) {
       onUpdateContactStatus(
         selectedContact.id,
         "Sending",
@@ -253,7 +264,7 @@ export default function EmailComposerPanel({
     try {
       const formData = new FormData();
       // Pass real unmasked email strictly in the server API request
-      formData.append("to", recipientEmail.trim());
+      formData.append("to", effectiveRecipientEmail);
       formData.append("subject", subject.trim());
       formData.append("body", body.trim());
       if (senderName.trim()) {
@@ -280,7 +291,7 @@ export default function EmailComposerPanel({
       if (!res.ok || !data.success) {
         const errMsg = data.error || "Failed to send email.";
         setError(errMsg);
-        if (selectedContact) {
+        if (selectedContact && !useCustomEmail) {
           onUpdateContactStatus(
             selectedContact.id,
             "Failed",
@@ -292,19 +303,19 @@ export default function EmailComposerPanel({
         const sentAt = data.sentAt || new Date().toISOString();
         setSendSuccess(
           `Sent from ${data.from || session?.user?.email || SUPPORT_EMAIL} to ${maskEmail(
-            recipientEmail
+            effectiveRecipientEmail
           )} at ${new Date(sentAt).toLocaleTimeString()}${
             data.attachmentName ? ` with "${data.attachmentName}"` : ""
           }.`
         );
-        if (selectedContact) {
+        if (selectedContact && !useCustomEmail) {
           onUpdateContactStatus(selectedContact.id, "Sent", sentAt, "");
         }
       }
     } catch {
       const errMsg = "Network error while sending email.";
       setError(errMsg);
-      if (selectedContact) {
+      if (selectedContact && !useCustomEmail) {
         onUpdateContactStatus(
           selectedContact.id,
           "Failed",
@@ -386,7 +397,7 @@ export default function EmailComposerPanel({
             ) : (
               <button
                 type="button"
-                onClick={() => signIn("google")}
+                onClick={handleConnectGoogle}
                 className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-slate-800"
               >
                 <svg
@@ -413,7 +424,7 @@ export default function EmailComposerPanel({
             </span>
             <button
               type="button"
-              onClick={() => signIn("google")}
+              onClick={handleConnectGoogle}
               className="rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-800"
             >
               Reconnect
@@ -495,32 +506,41 @@ export default function EmailComposerPanel({
               <div>
                 <div className="flex items-center justify-between">
                   <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                    HR Email (Masked)
+                    {useCustomEmail ? "Custom Email" : "HR Email (Masked)"}
                   </label>
                   <button
                     type="button"
-                    onClick={() => setEditingCustomEmail((prev) => !prev)}
+                    onClick={() => {
+                      if (useCustomEmail) {
+                        setUseCustomEmail(false);
+                        setCustomEmail("");
+                      } else {
+                        setCustomEmail("");
+                        setUseCustomEmail(true);
+                      }
+                    }}
                     className="text-[10px] font-semibold text-indigo-700 hover:underline"
                   >
-                    {editingCustomEmail ? "Done" : "Custom"}
+                    {useCustomEmail ? "Use Contact" : "Custom"}
                   </button>
                 </div>
-                {editingCustomEmail ? (
+                {useCustomEmail ? (
                   <input
                     type="email"
-                    value={recipientEmail}
-                    onChange={(e) => setRecipientEmail(e.target.value)}
-                    onBlur={() => setEditingCustomEmail(false)}
-                    placeholder="hr@company.com"
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                    value={customEmail}
+                    onChange={(e) => setCustomEmail(e.target.value)}
+                    placeholder="Enter a custom email address"
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                   />
                 ) : (
                   <div
-                    title="Masked in UI; real email used strictly when sending"
-                    className="mt-1 flex h-[34px] items-center rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-700"
+                    title="Strictly read-only masked email; real address is used only server-side when sending"
+                    className="mt-1 flex h-[34px] select-none items-center rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-700"
                   >
                     <span className="truncate">
-                      {recipientEmail ? maskEmail(recipientEmail) : "—"}
+                      {selectedContact?.hrEmail
+                        ? maskEmail(selectedContact.hrEmail)
+                        : "—"}
                     </span>
                   </div>
                 )}
@@ -804,7 +824,7 @@ export default function EmailComposerPanel({
                   type="button"
                   disabled={
                     sending ||
-                    !recipientEmail.trim() ||
+                    !effectiveRecipientEmail ||
                     !subject.trim() ||
                     !body.trim()
                   }

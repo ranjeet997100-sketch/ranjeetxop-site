@@ -153,6 +153,27 @@ export async function POST(req: NextRequest) {
     // 1. Primary path: Send via signed-in user's Google OAuth Gmail API (gmail.send)
     const session = await getServerSession(authOptions);
     if (session?.accessToken && !session.error) {
+      // Verify the OAuth token actually holds the gmail.send scope
+      const hasSendScopeFromSession = session.scope
+        ? session.scope
+            .split(/\s+/)
+            .some(
+              (s) =>
+                s === "https://www.googleapis.com/auth/gmail.send" ||
+                s === "https://mail.google.com/"
+            )
+        : null;
+
+      if (hasSendScopeFromSession === false) {
+        return NextResponse.json(
+          {
+            error:
+              "Your connected Google account does not have the Gmail send permission (gmail.send). Please click 'Disconnect', then click 'Connect Gmail with Google' and approve Gmail sending access.",
+          },
+          { status: 403 }
+        );
+      }
+
       const oauthEmail = session.user?.email || "me";
       const fromHeader = senderName
         ? `"${senderName.replace(/["\r\n]/g, "")}" <${oauthEmail}>`
@@ -182,17 +203,28 @@ export async function POST(req: NextRequest) {
 
       const gmailJson = (await gmailRes.json()) as {
         id?: string;
-        error?: { message?: string };
+        error?: { message?: string; status?: string };
       };
 
       if (!gmailRes.ok) {
+        const rawErr = gmailJson.error?.message || "";
+        const isPermissionOrAuthIssue =
+          gmailRes.status === 401 ||
+          gmailRes.status === 403 ||
+          /insufficient|scope|permission|unauthorized|invalid credentials/i.test(
+            rawErr
+          );
+
         return NextResponse.json(
           {
-            error:
-              gmailJson.error?.message ||
-              `Gmail API error (${gmailRes.status}). Try reconnecting Google.`,
+            error: isPermissionOrAuthIssue
+              ? `Google rejected sending from ${oauthEmail} (${
+                  rawErr || `HTTP ${gmailRes.status}`
+                }). Please click 'Disconnect', then click 'Connect Gmail with Google', select your Gmail account, and approve the 'Send email on your behalf' permission.`
+              : rawErr ||
+                `Gmail API error (${gmailRes.status}). Please click 'Disconnect' and reconnect your Google account.`,
           },
-          { status: gmailRes.status === 401 ? 401 : 502 }
+          { status: gmailRes.status === 401 || gmailRes.status === 403 ? gmailRes.status : 502 }
         );
       }
 

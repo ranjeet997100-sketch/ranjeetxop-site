@@ -245,6 +245,14 @@ export default function OutreachWorkspace() {
     );
   }
 
+  function handleConnectGoogle() {
+    void signIn(
+      "google",
+      { callbackUrl: window.location.href },
+      { prompt: "select_account consent" }
+    );
+  }
+
   async function handleLockWorkspace() {
     await fetch("/api/auth/logout", { method: "POST" });
     window.location.reload();
@@ -335,7 +343,7 @@ export default function OutreachWorkspace() {
             ) : (
               <button
                 type="button"
-                onClick={() => signIn("google")}
+                onClick={handleConnectGoogle}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
               >
                 <svg

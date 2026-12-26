@@ -5,6 +5,7 @@ declare module "next-auth" {
   interface Session {
     accessToken?: string;
     refreshToken?: string;
+    scope?: string;
     error?: string;
     user?: {
       name?: string | null;
@@ -19,6 +20,7 @@ declare module "next-auth/jwt" {
     accessToken?: string;
     refreshToken?: string;
     accessTokenExpires?: number;
+    scope?: string;
     email?: string | null;
     error?: string;
   }
