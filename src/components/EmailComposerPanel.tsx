@@ -1,42 +1,34 @@
 "use client";
 
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { signIn, signOut, useSession } from "next-auth/react";
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Copy,
-  Eye,
-  EyeOff,
   FileCheck2,
   FileUp,
-  KeyRound,
   Loader2,
+  LogOut,
   Mail,
   Paperclip,
-  PlugZap,
   Send,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
+import { maskEmail } from "@/lib/format";
 import { loadTailoredResumeBytes } from "@/lib/resumeStore";
 import {
   ContactStatus,
   EmailTone,
   GeneratedEmailResult,
-  GmailCredentials,
   HrContact,
   SavedTailoredResumeMeta,
   SUPPORT_EMAIL,
 } from "@/lib/types";
-
-export interface GmailVerifyState {
-  status: "idle" | "testing" | "connected" | "error";
-  email?: string;
-  mode?: "user" | "server-fallback";
-  message?: string;
-}
 
 interface EmailComposerPanelProps {
   selectedContact: HrContact | null;
@@ -46,10 +38,6 @@ interface EmailComposerPanelProps {
   setTailoredNotes: (value: string) => void;
   baseResumeText: string;
   tailoredResumes: SavedTailoredResumeMeta[];
-  gmailCreds: GmailCredentials;
-  setGmailCreds: (creds: GmailCredentials) => void;
-  gmailVerify: GmailVerifyState;
-  setGmailVerify: (state: GmailVerifyState) => void;
   onUpdateContactStatus: (
     id: string,
     status: ContactStatus,
@@ -68,19 +56,16 @@ export default function EmailComposerPanel({
   setTailoredNotes,
   baseResumeText,
   tailoredResumes,
-  gmailCreds,
-  setGmailCreds,
-  gmailVerify,
-  setGmailVerify,
   onUpdateContactStatus,
 }: EmailComposerPanelProps) {
+  const { data: session, status: sessionStatus } = useSession();
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [showAppPassword, setShowAppPassword] = useState(false);
-
+  // Real unmasked HR email stays strictly in state for /api/send-email
   const [recipientEmail, setRecipientEmail] = useState(
     selectedContact?.hrEmail ?? ""
   );
+  const [editingCustomEmail, setEditingCustomEmail] = useState(false);
   const [companyName, setCompanyName] = useState(
     selectedContact?.companyName ?? ""
   );
@@ -103,6 +88,10 @@ export default function EmailComposerPanel({
   const [sendSuccess, setSendSuccess] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const googleConnected = Boolean(
+    session?.user?.email && session?.accessToken && !session?.error
+  );
+
   // Locate matching saved tailored resume for the active company
   const matchingTailoredResume = useMemo(() => {
     const normCo = companyName.trim().toLowerCase();
@@ -120,6 +109,7 @@ export default function EmailComposerPanel({
   useEffect(() => {
     if (!selectedContact) return;
     setRecipientEmail(selectedContact.hrEmail);
+    setEditingCustomEmail(false);
     setCompanyName(selectedContact.companyName);
     setLocation(selectedContact.corporateOfficeLocation);
     setRole(selectedContact.role);
@@ -159,51 +149,9 @@ export default function EmailComposerPanel({
     };
   }, [matchingTailoredResume, isAutoAttached]);
 
-  async function handleTestGmailConnection() {
-    setGmailVerify({ status: "testing" });
-    try {
-      const res = await fetch("/api/verify-gmail", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: gmailCreds.email,
-          appPassword: gmailCreds.appPassword,
-        }),
-      });
-      const data = (await res.json()) as {
-        connected?: boolean;
-        email?: string;
-        mode?: "user" | "server-fallback";
-        error?: string;
-      };
-
-      if (!res.ok || !data.connected) {
-        setGmailVerify({
-          status: "error",
-          message: data.error || "Failed to connect to Gmail SMTP.",
-        });
-      } else {
-        setGmailVerify({
-          status: "connected",
-          email: data.email,
-          mode: data.mode,
-          message:
-            data.mode === "user"
-              ? `Connected as ${data.email}`
-              : `Connected via server fallback (${data.email})`,
-        });
-      }
-    } catch {
-      setGmailVerify({
-        status: "error",
-        message: "Network error while verifying Gmail SMTP credentials.",
-      });
-    }
-  }
-
   async function handleGenerateEmail() {
     if (!companyName.trim() && !recipientEmail.trim()) {
-      setError("Please select a contact or enter a Company Name / HR Email.");
+      setError("Please select a contact or enter a Company Name.");
       return;
     }
 
@@ -228,14 +176,14 @@ export default function EmailComposerPanel({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           companyName,
-          hrEmail: recipientEmail,
+          hrEmail: maskEmail(recipientEmail),
           corporateOfficeLocation: location,
           role,
           category,
           tone,
           tailoredNotes: effectiveNotes,
           resumeSummary: baseResumeText.slice(0, 4000),
-          senderName,
+          senderName: senderName || session?.user?.name || "",
         }),
       });
 
@@ -268,7 +216,9 @@ export default function EmailComposerPanel({
       return;
     }
     if (file.size > 4 * 1024 * 1024) {
-      setError("Attachment must be 4 MB or smaller for Vercel serverless upload.");
+      setError(
+        "Attachment must be 4 MB or smaller for Vercel serverless upload."
+      );
       e.target.value = "";
       return;
     }
@@ -281,7 +231,9 @@ export default function EmailComposerPanel({
 
   async function handleSendEmail() {
     if (!recipientEmail.trim() || !subject.trim() || !body.trim()) {
-      setError("Recipient HR email, subject, and body are all required to send.");
+      setError(
+        "Recipient HR email, subject, and body are all required to send."
+      );
       return;
     }
 
@@ -300,17 +252,12 @@ export default function EmailComposerPanel({
 
     try {
       const formData = new FormData();
+      // Pass real unmasked email strictly in the server API request
       formData.append("to", recipientEmail.trim());
       formData.append("subject", subject.trim());
       formData.append("body", body.trim());
       if (senderName.trim()) {
         formData.append("senderName", senderName.trim());
-      }
-      if (gmailCreds.email.trim()) {
-        formData.append("senderGmail", gmailCreds.email.trim());
-      }
-      if (gmailCreds.appPassword.trim()) {
-        formData.append("senderAppPassword", gmailCreds.appPassword.trim());
       }
       if (attachedFile) {
         formData.append("attachment", attachedFile);
@@ -325,12 +272,13 @@ export default function EmailComposerPanel({
         success?: boolean;
         sentAt?: string;
         from?: string;
+        mode?: "google-oauth" | "smtp-fallback";
         error?: string;
         attachmentName?: string | null;
       };
 
       if (!res.ok || !data.success) {
-        const errMsg = data.error || "Failed to send email via Gmail SMTP.";
+        const errMsg = data.error || "Failed to send email.";
         setError(errMsg);
         if (selectedContact) {
           onUpdateContactStatus(
@@ -343,9 +291,9 @@ export default function EmailComposerPanel({
       } else {
         const sentAt = data.sentAt || new Date().toISOString();
         setSendSuccess(
-          `Sent from ${data.from || gmailCreds.email || SUPPORT_EMAIL} to ${recipientEmail.trim()} at ${new Date(
-            sentAt
-          ).toLocaleTimeString()}${
+          `Sent from ${data.from || session?.user?.email || SUPPORT_EMAIL} to ${maskEmail(
+            recipientEmail
+          )} at ${new Date(sentAt).toLocaleTimeString()}${
             data.attachmentName ? ` with "${data.attachmentName}"` : ""
           }.`
         );
@@ -381,167 +329,95 @@ export default function EmailComposerPanel({
   }
 
   const wordCount = body.trim() ? body.trim().split(/\s+/).length : 0;
-  const activeSenderDisplay = gmailCreds.email.trim()
-    ? `${gmailCreds.email.trim()} (Your Gmail)`
-    : `${SUPPORT_EMAIL} (Server Fallback)`;
+  const activeSenderDisplay = googleConnected
+    ? `${session?.user?.email} (Google OAuth · gmail.send)`
+    : `${SUPPORT_EMAIL} (SMTP Fallback if configured)`;
 
   return (
     <div className="space-y-6">
-      {/* Connect Your Gmail Card */}
+      {/* One-Click Google OAuth Card */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-950 text-emerald-400">
-              <PlugZap className="h-4 w-4" />
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div className="flex items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-950 text-emerald-400">
+              <ShieldCheck className="h-4.5 w-4.5" />
             </span>
             <div>
               <h2 className="text-sm font-bold text-slate-950">
-                Connect Your Gmail
+                Gmail Account Connection (Google OAuth)
               </h2>
-              <p className="text-[11px] text-slate-500">
-                Send from your own Gmail using a 16-character Google App
-                Password. Stored only in your browser session — never saved on
-                our server.
+              <p className="mt-0.5 text-xs text-slate-500">
+                Connect your Google account with one click using only{" "}
+                <code className="font-mono text-[11px] text-slate-700">
+                  gmail.send
+                </code>
+                . We never read or store your inbox.{" "}
+                <Link
+                  href="/privacy"
+                  className="font-semibold text-indigo-700 hover:underline"
+                >
+                  Privacy Policy
+                </Link>
               </p>
             </div>
           </div>
 
-          {/* Connection Status Pill */}
-          <div>
-            {gmailVerify.status === "connected" ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                Connected{gmailVerify.email ? ` · ${gmailVerify.email}` : ""}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {sessionStatus === "loading" ? (
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-500">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Checking session...
               </span>
-            ) : gmailVerify.status === "error" ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800">
-                <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
-                Connection Error
-              </span>
-            ) : gmailCreds.email && gmailCreds.appPassword ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800">
-                Not Verified Yet
-              </span>
+            ) : googleConnected ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-1.5 text-xs font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                  Connected: {session?.user?.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => signOut({ redirect: false })}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Disconnect
+                </button>
+              </>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600">
-                Server Fallback Ready
-              </span>
+              <button
+                type="button"
+                onClick={() => signIn("google")}
+                className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-slate-800"
+              >
+                <svg
+                  className="h-4 w-4"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    fill="#EA4335"
+                    d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.8-5.5 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.2 14.7 2.2 12 2.2 6.6 2.2 2.2 6.6 2.2 12S6.6 21.8 12 21.8c6.9 0 9.6-4.8 9.6-7.3 0-.5-.1-.9-.1-1.3H12z"
+                  />
+                </svg>
+                Connect Gmail with Google
+              </button>
             )}
           </div>
         </div>
 
-        <div className="mt-4 grid gap-3.5 md:grid-cols-12 md:items-end">
-          <div className="md:col-span-4">
-            <label
-              htmlFor="gmail-sender-email"
-              className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-            >
-              Sender Email (Gmail)
-            </label>
-            <input
-              id="gmail-sender-email"
-              type="email"
-              autoComplete="email"
-              value={gmailCreds.email}
-              onChange={(e) => {
-                setGmailCreds({ ...gmailCreds, email: e.target.value });
-                if (gmailVerify.status !== "idle")
-                  setGmailVerify({ status: "idle" });
-              }}
-              placeholder="yourname@gmail.com"
-              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-
-          <div className="md:col-span-5">
-            <label
-              htmlFor="gmail-app-password"
-              className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-            >
-              16-Character Gmail App Password
-            </label>
-            <div className="relative mt-1">
-              <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-slate-400">
-                <KeyRound className="h-3.5 w-3.5" />
-              </span>
-              <input
-                id="gmail-app-password"
-                type={showAppPassword ? "text" : "password"}
-                autoComplete="off"
-                value={gmailCreds.appPassword}
-                onChange={(e) => {
-                  setGmailCreds({ ...gmailCreds, appPassword: e.target.value });
-                  if (gmailVerify.status !== "idle")
-                    setGmailVerify({ status: "idle" });
-                }}
-                placeholder="xxxx xxxx xxxx xxxx"
-                className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-9 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setShowAppPassword((prev) => !prev)}
-                aria-label={showAppPassword ? "Hide password" : "Show password"}
-                className="absolute inset-y-0 right-2.5 flex items-center text-slate-400 hover:text-slate-700"
-              >
-                {showAppPassword ? (
-                  <EyeOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 md:col-span-3">
+        {session?.error && (
+          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+            <span>
+              Your Google token expired ({session.error}). Please reconnect your
+              Google account.
+            </span>
             <button
               type="button"
-              disabled={gmailVerify.status === "testing"}
-              onClick={handleTestGmailConnection}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              onClick={() => signIn("google")}
+              className="rounded-lg bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-800"
             >
-              {gmailVerify.status === "testing" ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Testing...
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                  Test Gmail Connection
-                </>
-              )}
+              Reconnect
             </button>
-
-            {(gmailCreds.email || gmailCreds.appPassword) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setGmailCreds({ email: "", appPassword: "" });
-                  setGmailVerify({ status: "idle" });
-                }}
-                title="Clear session Gmail credentials"
-                className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100"
-              >
-                Clear
-              </button>
-            )}
-          </div>
-        </div>
-
-        {gmailVerify.message && (
-          <div
-            className={`mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium ${
-              gmailVerify.status === "connected"
-                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
-                : "border-rose-200 bg-rose-50 text-rose-800"
-            }`}
-          >
-            {gmailVerify.status === "connected" ? (
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" />
-            ) : (
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
-            )}
-            <span>{gmailVerify.message}</span>
           </div>
         )}
       </div>
@@ -594,7 +470,8 @@ export default function EmailComposerPanel({
                   </option>
                   {contacts.map((c) => (
                     <option key={c.id} value={c.id}>
-                      #{c.sNo} · {c.companyName} ({c.hrEmail}) — {c.status}
+                      #{c.sNo} · {c.companyName} ({maskEmail(c.hrEmail)}) —{" "}
+                      {c.status}
                     </option>
                   ))}
                 </select>
@@ -616,16 +493,37 @@ export default function EmailComposerPanel({
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  HR Email
-                </label>
-                <input
-                  type="email"
-                  value={recipientEmail}
-                  onChange={(e) => setRecipientEmail(e.target.value)}
-                  placeholder="hr@company.com"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
-                />
+                <div className="flex items-center justify-between">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    HR Email (Masked)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setEditingCustomEmail((prev) => !prev)}
+                    className="text-[10px] font-semibold text-indigo-700 hover:underline"
+                  >
+                    {editingCustomEmail ? "Done" : "Custom"}
+                  </button>
+                </div>
+                {editingCustomEmail ? (
+                  <input
+                    type="email"
+                    value={recipientEmail}
+                    onChange={(e) => setRecipientEmail(e.target.value)}
+                    onBlur={() => setEditingCustomEmail(false)}
+                    placeholder="hr@company.com"
+                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                ) : (
+                  <div
+                    title="Masked in UI; real email used strictly when sending"
+                    className="mt-1 flex h-[34px] items-center rounded-xl border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-700"
+                  >
+                    <span className="truncate">
+                      {recipientEmail ? maskEmail(recipientEmail) : "—"}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -675,7 +573,7 @@ export default function EmailComposerPanel({
                   type="text"
                   value={senderName}
                   onChange={(e) => setSenderName(e.target.value)}
-                  placeholder="Sign-off display name"
+                  placeholder={session?.user?.name || "Sign-off display name"}
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
                 />
               </div>

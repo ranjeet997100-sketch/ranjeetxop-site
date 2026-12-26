@@ -7,18 +7,22 @@ import {
   ArrowRight,
   Building2,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Download,
   FileCheck2,
   FileText,
   Loader2,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
   Upload,
 } from "lucide-react";
+import { maskEmail } from "@/lib/format";
 import {
   buildCompanyTailoredResumeFile,
   buildTailoredResumesZip,
@@ -37,6 +41,13 @@ import {
   StoredBaseResumeMeta,
   TailoredResumeResult,
 } from "@/lib/types";
+
+const COMPANY_REQUEST_TIMEOUT_MS = 45_000;
+
+interface FailedCompanyItem {
+  contact: HrContact;
+  error: string;
+}
 
 interface ResumeTailorPanelProps {
   baseResumeMeta: StoredBaseResumeMeta | null;
@@ -70,15 +81,20 @@ export default function ResumeTailorPanel({
 }: ResumeTailorPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBatchRef = useRef(false);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const [scope, setScope] = useState<"selected" | "filtered">("selected");
   const [parsingFile, setParsingFile] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [progress, setProgress] = useState<{
     current: number;
     total: number;
     companyName: string;
   } | null>(null);
+  const [failedCompanies, setFailedCompanies] = useState<FailedCompanyItem[]>(
+    []
+  );
   const [error, setError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -96,7 +112,6 @@ export default function ResumeTailorPanel({
             ? [selectedContact]
             : [];
 
-    // Deduplicate by normalized company name so each company gets one tailored file
     const seen = new Set<string>();
     const deduped: HrContact[] = [];
     for (const c of raw) {
@@ -155,7 +170,8 @@ export default function ResumeTailorPanel({
         const meta: StoredBaseResumeMeta = {
           fileName: data.fileName || file.name,
           format,
-          mimeType: file.type || (format === "pdf" ? "application/pdf" : "text/plain"),
+          mimeType:
+            file.type || (format === "pdf" ? "application/pdf" : "text/plain"),
           text: data.text,
           uploadedAt: new Date().toISOString(),
           sizeBytes: rawBytes.byteLength,
@@ -192,12 +208,125 @@ export default function ResumeTailorPanel({
     onBaseResumeUpdated(meta, baseResumeBytes);
   }
 
-  async function handleAutoGenerateBatch() {
+  /**
+   * Tailors a single company with a strict timeout, saves immediately to IndexedDB,
+   * and pushes the saved card into React state right away so the UI updates instantly.
+   */
+  async function tailorAndSaveSingleCompany(
+    contact: HrContact
+  ): Promise<{ ok: true; meta: SavedTailoredResumeMeta } | { ok: false; error: string }> {
+    if (!baseResumeMeta?.text.trim()) {
+      return { ok: false, error: "Base resume text is empty." };
+    }
+
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+    let timedOut = false;
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, COMPANY_REQUEST_TIMEOUT_MS);
+
+    try {
+      const res = await fetch("/api/tailor-resume", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          resumeText: baseResumeMeta.text,
+          companyName: contact.companyName,
+          role: contact.role,
+          category: contact.category,
+          corporateOfficeLocation: contact.corporateOfficeLocation,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        result?: TailoredResumeResult;
+        error?: string;
+      };
+
+      if (!res.ok || !data.result) {
+        return {
+          ok: false,
+          error:
+            data.error ||
+            `Server returned ${res.status} while tailoring for ${contact.companyName}.`,
+        };
+      }
+
+      const built = await buildCompanyTailoredResumeFile({
+        companyName: contact.companyName,
+        baseFormat: baseResumeMeta.format,
+        baseBytes: baseResumeBytes,
+        baseResumeText: baseResumeMeta.text,
+        tailor: data.result,
+      });
+
+      const id = `tr-${contact.companyName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")}`;
+
+      const meta: SavedTailoredResumeMeta = {
+        id,
+        contactId: contact.id,
+        companyName: contact.companyName,
+        fileName: built.fileName,
+        format: built.format,
+        mimeType: built.mimeType,
+        role: contact.role,
+        category: contact.category,
+        generatedAt: new Date().toISOString(),
+        sizeBytes: built.bytes.byteLength,
+        result: data.result,
+      };
+
+      // Immediately persist to IndexedDB and render card in right-hand list
+      await saveTailoredResume(meta, built.bytes);
+
+      setTailoredResumes((prev) => {
+        const withoutOld = prev.filter((item) => item.id !== meta.id);
+        return [meta, ...withoutOld];
+      });
+      setFailedCompanies((prev) =>
+        prev.filter((f) => f.contact.id !== contact.id)
+      );
+      setExpandedId((prev) => prev ?? meta.id);
+
+      return { ok: true, meta };
+    } catch (err) {
+      if (timedOut) {
+        return {
+          ok: false,
+          error: `Timed out after ${COMPANY_REQUEST_TIMEOUT_MS / 1000}s while waiting for Gemini.`,
+        };
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        return { ok: false, error: "Cancelled by user." };
+      }
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : `Unexpected error for ${contact.companyName}.`,
+      };
+    } finally {
+      clearTimeout(timeoutId);
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+    }
+  }
+
+  async function runBatchForContacts(list: HrContact[]) {
     if (!baseResumeMeta?.text.trim()) {
       setError("Please upload your base resume (.pdf, .docx, or .txt) first.");
       return;
     }
-    if (targetContacts.length === 0) {
+    if (list.length === 0) {
       setError(
         "No target companies selected. Select one or more rows in the Contacts tab first."
       );
@@ -211,102 +340,68 @@ export default function ResumeTailorPanel({
 
     let succeeded = 0;
     let failedCount = 0;
-    let lastErr = "";
 
-    for (let i = 0; i < targetContacts.length; i++) {
+    for (let i = 0; i < list.length; i++) {
       if (cancelBatchRef.current) break;
 
-      const contact = targetContacts[i];
+      const contact = list[i];
       setProgress({
         current: i + 1,
-        total: targetContacts.length,
+        total: list.length,
         companyName: contact.companyName,
       });
 
-      try {
-        const res = await fetch("/api/tailor-resume", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            resumeText: baseResumeMeta.text,
-            companyName: contact.companyName,
-            role: contact.role,
-            category: contact.category,
-            corporateOfficeLocation: contact.corporateOfficeLocation,
-          }),
-        });
-
-        const data = (await res.json()) as {
-          result?: TailoredResumeResult;
-          error?: string;
-        };
-
-        if (!res.ok || !data.result) {
-          failedCount++;
-          lastErr = data.error || `Failed for ${contact.companyName}`;
-          continue;
-        }
-
-        const built = await buildCompanyTailoredResumeFile({
-          companyName: contact.companyName,
-          baseFormat: baseResumeMeta.format,
-          baseBytes: baseResumeBytes,
-          baseResumeText: baseResumeMeta.text,
-          tailor: data.result,
-        });
-
-        const id = `tr-${contact.companyName
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")}`;
-
-        const meta: SavedTailoredResumeMeta = {
-          id,
-          contactId: contact.id,
-          companyName: contact.companyName,
-          fileName: built.fileName,
-          format: built.format,
-          mimeType: built.mimeType,
-          role: contact.role,
-          category: contact.category,
-          generatedAt: new Date().toISOString(),
-          sizeBytes: built.bytes.byteLength,
-          result: data.result,
-        };
-
-        await saveTailoredResume(meta, built.bytes);
-
-        setTailoredResumes((prev) => {
-          const filtered = prev.filter((item) => item.id !== meta.id);
-          return [meta, ...filtered];
-        });
-
-        setExpandedId(meta.id);
+      const outcome = await tailorAndSaveSingleCompany(contact);
+      if (outcome.ok) {
         succeeded++;
-      } catch (err) {
+      } else {
+        if (cancelBatchRef.current && outcome.error === "Cancelled by user.") {
+          break;
+        }
         failedCount++;
-        lastErr =
-          err instanceof Error
-            ? err.message
-            : `Error tailoring for ${contact.companyName}`;
+        setFailedCompanies((prev) => {
+          const rest = prev.filter((f) => f.contact.id !== contact.id);
+          return [...rest, { contact, error: outcome.error }];
+        });
       }
     }
 
     setGenerating(false);
     setProgress(null);
 
-    if (succeeded > 0) {
+    if (succeeded > 0 || failedCount > 0) {
       setStatusNotice(
-        `Generated and saved ${succeeded} company-specific resume${
-          succeeded === 1 ? "" : "s"
-        }${cancelBatchRef.current ? " (batch stopped early)" : ""}${
-          failedCount > 0 ? ` · ${failedCount} failed` : ""
-        }.`
+        `Saved ${succeeded} tailored resume${succeeded === 1 ? "" : "s"} immediately to browser storage${
+          cancelBatchRef.current ? " (batch stopped early)" : ""
+        }${failedCount > 0 ? ` · ${failedCount} failed (retry below)` : ""}.`
       );
     }
-    if (failedCount > 0 && lastErr) {
-      setError(lastErr);
+  }
+
+  function handleStopBatch() {
+    cancelBatchRef.current = true;
+    activeAbortRef.current?.abort();
+  }
+
+  async function handleRetrySingle(item: FailedCompanyItem) {
+    if (generating || retryingId) return;
+    setRetryingId(item.contact.id);
+    setError(null);
+
+    const outcome = await tailorAndSaveSingleCompany(item.contact);
+    if (outcome.ok) {
+      setStatusNotice(
+        `Saved ${outcome.meta.fileName} immediately to browser storage.`
+      );
+    } else {
+      setFailedCompanies((prev) =>
+        prev.map((f) =>
+          f.contact.id === item.contact.id ? { ...f, error: outcome.error } : f
+        )
+      );
     }
+
+    setRetryingId(null);
   }
 
   async function handleDownloadSingle(item: SavedTailoredResumeMeta) {
@@ -507,7 +602,7 @@ export default function ResumeTailorPanel({
             </button>
           </div>
 
-          {/* Preview List of Target Companies */}
+          {/* Preview List of Target Companies (masked HR email) */}
           <div className="mt-3.5 max-h-52 space-y-1.5 overflow-y-auto pr-1">
             {targetContacts.length === 0 ? (
               <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
@@ -532,10 +627,12 @@ export default function ResumeTailorPanel({
                       <p className="truncate text-[11px] text-slate-500">
                         {c.role || "Auto-inferred role"} ·{" "}
                         {c.category || "Auto-inferred domain"}
+                        {c.hrEmail ? ` · ${maskEmail(c.hrEmail)}` : ""}
                       </p>
                     </div>
                     {alreadySaved ? (
-                      <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                        <CheckCircle2 className="h-2.5 w-2.5" />
                         Saved
                       </span>
                     ) : (
@@ -549,7 +646,7 @@ export default function ResumeTailorPanel({
             )}
           </div>
 
-          {/* Progress Bar */}
+          {/* Live Progress Bar */}
           {generating && progress && (
             <div className="mt-4 rounded-xl border border-indigo-200 bg-indigo-50 p-3">
               <div className="flex items-center justify-between text-xs font-semibold text-indigo-950">
@@ -559,9 +656,7 @@ export default function ResumeTailorPanel({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    cancelBatchRef.current = true;
-                  }}
+                  onClick={handleStopBatch}
                   className="ml-2 inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[11px] text-rose-700 hover:bg-rose-50"
                 >
                   <Square className="h-2.5 w-2.5 fill-current" />
@@ -577,6 +672,61 @@ export default function ResumeTailorPanel({
                     )}%`,
                   }}
                 />
+              </div>
+              <p className="mt-1.5 text-[10px] text-indigo-700">
+                Each company saves immediately to IndexedDB as soon as it
+                completes (45s timeout per company).
+              </p>
+            </div>
+          )}
+
+          {/* Per-Company Failure & Retry List */}
+          {failedCompanies.length > 0 && (
+            <div className="mt-3.5 rounded-xl border border-rose-200 bg-rose-50/80 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-900">
+                  <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
+                  Failed Companies ({failedCompanies.length})
+                </span>
+                <button
+                  type="button"
+                  disabled={generating}
+                  onClick={() =>
+                    runBatchForContacts(failedCompanies.map((f) => f.contact))
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg bg-rose-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Retry All
+                </button>
+              </div>
+              <div className="mt-2 space-y-1.5">
+                {failedCompanies.map((item) => (
+                  <div
+                    key={item.contact.id}
+                    className="flex items-start justify-between gap-2 rounded-lg border border-rose-200/80 bg-white px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-slate-900">
+                        {item.contact.companyName}
+                      </p>
+                      <p className="mt-0.5 text-rose-700">{item.error}</p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={generating || retryingId === item.contact.id}
+                      onClick={() => handleRetrySingle(item)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      {retryingId === item.contact.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3 w-3" />
+                      )}
+                      Retry
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -601,7 +751,7 @@ export default function ResumeTailorPanel({
               !baseResumeMeta?.text.trim() ||
               targetContacts.length === 0
             }
-            onClick={handleAutoGenerateBatch}
+            onClick={() => runBatchForContacts(targetContacts)}
             className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {generating ? (
@@ -622,7 +772,7 @@ export default function ResumeTailorPanel({
         </div>
       </div>
 
-      {/* Right Column: Saved Company-Specific Tailored Resumes */}
+      {/* Right Column: Saved Company-Specific Tailored Resumes (Instant Updates) */}
       <div className="lg:col-span-7">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
@@ -631,8 +781,8 @@ export default function ResumeTailorPanel({
                 Saved Company-Specific Resumes ({tailoredResumes.length})
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Stored in browser IndexedDB and auto-attached when composing
-                emails for matching companies.
+                Each file saves immediately to IndexedDB as soon as it finishes
+                and auto-attaches in Email &amp; Send.
               </p>
             </div>
 
@@ -665,11 +815,10 @@ export default function ResumeTailorPanel({
                 Upload your <code className="font-mono">.pdf</code> or{" "}
                 <code className="font-mono">.docx</code> resume on the left,
                 pick one or more companies from your Contacts table, and click{" "}
-                <strong>Auto-Generate Tailored Resumes</strong>. Each file will
-                be saved as{" "}
+                <strong>Auto-Generate Tailored Resumes</strong>. Each file
+                appears here immediately upon completion as{" "}
                 <code className="font-mono">&lt;CompanyName&gt;_Resume.pdf</code>{" "}
-                / <code className="font-mono">.docx</code> and auto-attached to
-                outreach emails.
+                / <code className="font-mono">.docx</code>.
               </p>
             </div>
           ) : (
@@ -684,11 +833,15 @@ export default function ResumeTailorPanel({
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                            <CheckCircle2 className="h-3 w-3 text-emerald-600" />
+                            Saved
+                          </span>
                           <span className="font-mono text-xs font-bold text-slate-950">
                             {item.fileName}
                           </span>
                           <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-indigo-800">
-                            {item.format} · {(item.sizeBytes / 1024).toFixed(1)}{" "}
+                            .{item.format} · {(item.sizeBytes / 1024).toFixed(1)}{" "}
                             KB
                           </span>
                         </div>
@@ -697,6 +850,14 @@ export default function ResumeTailorPanel({
                           <span className="text-slate-500">
                             {item.result.domainFocus}
                           </span>
+                        </p>
+                        <p className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] text-slate-400">
+                          <Clock className="h-3 w-3" />
+                          Saved{" "}
+                          {new Date(item.generatedAt).toLocaleString([], {
+                            dateStyle: "short",
+                            timeStyle: "short",
+                          })}
                         </p>
                       </div>
 
@@ -707,7 +868,7 @@ export default function ResumeTailorPanel({
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100"
                         >
                           <Download className="h-3.5 w-3.5" />
-                          Download
+                          Download .{item.format}
                         </button>
                         <button
                           type="button"
@@ -789,7 +950,7 @@ export default function ResumeTailorPanel({
                     {isExpanded && (
                       <div className="mt-3 space-y-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs">
                         <div>
-                          <p className="font-semibold uppercase tracking-wide text-[10px] text-indigo-700">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
                             Headline / Summary Alignment
                           </p>
                           <p className="mt-1 text-slate-800">
@@ -798,7 +959,7 @@ export default function ResumeTailorPanel({
                         </div>
 
                         <div>
-                          <p className="font-semibold uppercase tracking-wide text-[10px] text-indigo-700">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
                             Fact-Preserving Bullet Refinements
                           </p>
                           <ul className="mt-1.5 space-y-1.5 text-slate-700">
@@ -814,7 +975,7 @@ export default function ResumeTailorPanel({
                         </div>
 
                         <div>
-                          <p className="font-semibold uppercase tracking-wide text-[10px] text-indigo-700">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">
                             Keyword Checklist
                           </p>
                           <div className="mt-1.5 flex flex-wrap gap-1.5">

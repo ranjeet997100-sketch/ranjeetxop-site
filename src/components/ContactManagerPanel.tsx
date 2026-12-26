@@ -28,6 +28,7 @@ import {
   normalizeEmail,
   parseContactsFile,
 } from "@/lib/excel";
+import { maskEmail } from "@/lib/format";
 import {
   ContactStatus,
   DEFAULT_CATEGORIES,
@@ -870,7 +871,7 @@ export default function ContactManagerPanel({
                       <td className="px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-slate-700">
-                            {contact.hrEmail || "—"}
+                            {contact.hrEmail ? maskEmail(contact.hrEmail) : "—"}
                           </span>
                           {isDuplicate && (
                             <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">

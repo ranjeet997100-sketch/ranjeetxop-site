@@ -1,27 +1,28 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { signIn, signOut, useSession } from "next-auth/react";
 import {
   CheckCircle2,
   FileSpreadsheet,
+  Lock,
+  LogOut,
   Mail,
-  PlugZap,
   Send,
   Sparkles,
 } from "lucide-react";
 import ContactManagerPanel from "@/components/ContactManagerPanel";
 import ResumeTailorPanel from "@/components/ResumeTailorPanel";
-import EmailComposerPanel, {
-  GmailVerifyState,
-} from "@/components/EmailComposerPanel";
+import EmailComposerPanel from "@/components/EmailComposerPanel";
 import { fetchPreloadedContacts } from "@/lib/excel";
+import { maskEmail } from "@/lib/format";
 import {
   loadAllTailoredResumesMeta,
   loadBaseResume,
 } from "@/lib/resumeStore";
 import {
   ContactStatus,
-  GmailCredentials,
   HrContact,
   ImportedSummaryMetrics,
   SavedTailoredResumeMeta,
@@ -33,9 +34,9 @@ type ActiveTab = "contacts" | "tailor" | "compose";
 
 const STORAGE_CONTACTS_KEY = "hr_outreach_contacts_v2";
 const STORAGE_SUMMARY_KEY = "hr_outreach_summary_v2";
-const SESSION_GMAIL_KEY = "hr_outreach_gmail_session_v1";
 
 export default function OutreachWorkspace() {
+  const { data: session } = useSession();
   const [activeTab, setActiveTab] = useState<ActiveTab>("contacts");
   const [hydrated, setHydrated] = useState(false);
 
@@ -64,14 +65,9 @@ export default function OutreachWorkspace() {
   // Shared notes piped into Email Composer
   const [tailoredNotes, setTailoredNotes] = useState("");
 
-  // Per-user Gmail credentials (browser sessionStorage ONLY — never persisted on server)
-  const [gmailCreds, setGmailCreds] = useState<GmailCredentials>({
-    email: "",
-    appPassword: "",
-  });
-  const [gmailVerify, setGmailVerify] = useState<GmailVerifyState>({
-    status: "idle",
-  });
+  const googleConnected = Boolean(
+    session?.user?.email && session?.accessToken && !session?.error
+  );
 
   const loadPreloadedDataset = useCallback(async () => {
     setLoadingDefaultData(true);
@@ -100,23 +96,6 @@ export default function OutreachWorkspace() {
     let cancelled = false;
 
     async function hydrateWorkspace() {
-      // 1. Restore session-only Gmail creds if present
-      try {
-        const savedGmail = sessionStorage.getItem(SESSION_GMAIL_KEY);
-        if (savedGmail) {
-          const parsedGmail = JSON.parse(savedGmail) as GmailCredentials;
-          if (parsedGmail && typeof parsedGmail.email === "string") {
-            setGmailCreds({
-              email: parsedGmail.email,
-              appPassword: parsedGmail.appPassword ?? "",
-            });
-          }
-        }
-      } catch {
-        // ignore
-      }
-
-      // 2. Restore contacts from localStorage if user already modified them; else fetch pre-loaded public Excel
       let loadedContactsFromLocal = false;
       try {
         const savedContacts = localStorage.getItem(STORAGE_CONTACTS_KEY);
@@ -144,7 +123,6 @@ export default function OutreachWorkspace() {
         setLoadingDefaultData(false);
       }
 
-      // 3. Load base resume & saved company-specific tailored resumes from IndexedDB
       const [base, savedTailored] = await Promise.all([
         loadBaseResume(),
         loadAllTailoredResumesMeta(),
@@ -184,20 +162,6 @@ export default function OutreachWorkspace() {
       // ignore
     }
   }, [importedSummary, hydrated]);
-
-  // Persist user Gmail creds in sessionStorage only
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      if (gmailCreds.email || gmailCreds.appPassword) {
-        sessionStorage.setItem(SESSION_GMAIL_KEY, JSON.stringify(gmailCreds));
-      } else {
-        sessionStorage.removeItem(SESSION_GMAIL_KEY);
-      }
-    } catch {
-      // ignore
-    }
-  }, [gmailCreds, hydrated]);
 
   const selectedContact = useMemo(
     () => contacts.find((c) => c.id === selectedContactId) ?? null,
@@ -281,6 +245,11 @@ export default function OutreachWorkspace() {
     );
   }
 
+  async function handleLockWorkspace() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    window.location.reload();
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       {/* Top App Bar */}
@@ -343,31 +312,59 @@ export default function OutreachWorkspace() {
             </button>
           </nav>
 
-          {/* Gmail Connection Shortcut Badge */}
-          <button
-            type="button"
-            onClick={() => setActiveTab("compose")}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
-              gmailVerify.status === "connected"
-                ? "border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-            }`}
-          >
-            {gmailVerify.status === "connected" ? (
-              <>
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-                Gmail Connected
-              </>
+          {/* Right Controls: Google OAuth & PIN Lock */}
+          <div className="flex flex-wrap items-center gap-2">
+            {googleConnected ? (
+              <div className="flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                  <span className="max-w-[160px] truncate">
+                    Connected: {session?.user?.email}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => signOut({ redirect: false })}
+                  title="Disconnect Google account"
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Disconnect
+                </button>
+              </div>
             ) : (
-              <>
-                <PlugZap className="h-3.5 w-3.5 text-slate-500" />
-                Connect Gmail
-              </>
+              <button
+                type="button"
+                onClick={() => signIn("google")}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-950 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
+              >
+                <svg
+                  className="h-3.5 w-3.5"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    fill="#EA4335"
+                    d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.8-5.5 3.8-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.2 14.7 2.2 12 2.2 6.6 2.2 2.2 6.6 2.2 12S6.6 21.8 12 21.8c6.9 0 9.6-4.8 9.6-7.3 0-.5-.1-.9-.1-1.3H12z"
+                  />
+                </svg>
+                Connect Gmail with Google
+              </button>
             )}
-          </button>
+
+            <button
+              type="button"
+              onClick={handleLockWorkspace}
+              title="Lock workspace behind PIN"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              Lock
+            </button>
+          </div>
         </div>
 
-        {/* Selected Contact Quick-Context Strip */}
+        {/* Selected Contact Quick-Context Strip (Masked Email) */}
         {selectedContact && (
           <div className="border-t border-slate-100 bg-slate-50/90">
             <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs sm:px-6 lg:px-8">
@@ -377,7 +374,7 @@ export default function OutreachWorkspace() {
                   {selectedContact.companyName}
                 </span>
                 <span className="font-mono text-slate-600">
-                  ({selectedContact.hrEmail})
+                  ({maskEmail(selectedContact.hrEmail)})
                 </span>
                 {selectedContact.corporateOfficeLocation && (
                   <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[11px] text-slate-700">
@@ -461,10 +458,6 @@ export default function OutreachWorkspace() {
             setTailoredNotes={setTailoredNotes}
             baseResumeText={baseResumeMeta?.text ?? ""}
             tailoredResumes={tailoredResumes}
-            gmailCreds={gmailCreds}
-            setGmailCreds={setGmailCreds}
-            gmailVerify={gmailVerify}
-            setGmailVerify={setGmailVerify}
             onUpdateContactStatus={handleUpdateContactStatus}
           />
         )}
@@ -473,7 +466,16 @@ export default function OutreachWorkspace() {
       {/* Minimal Support Footer */}
       <footer className="border-t border-slate-200 bg-white py-4">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 text-xs text-slate-500 sm:px-6 lg:px-8">
-          <span>HR Outreach Workspace</span>
+          <div className="flex items-center gap-3">
+            <span>HR Outreach Workspace</span>
+            <span>·</span>
+            <Link
+              href="/privacy"
+              className="font-medium text-slate-600 hover:text-slate-950 hover:underline"
+            >
+              Privacy Policy
+            </Link>
+          </div>
           <span>
             Support:{" "}
             <a

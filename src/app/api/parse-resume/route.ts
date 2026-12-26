@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import mammoth from "mammoth";
 import { extractText } from "unpdf";
+import { requireApiAuth } from "@/lib/auth";
 
 export const runtime = "nodejs";
 
 const MAX_RESUME_FILE_BYTES = 4 * 1024 * 1024; // 4 MB
 
 export async function POST(req: NextRequest) {
+  const authError = await requireApiAuth();
+  if (authError) return authError;
+
   try {
     const formData = await req.formData();
     const file = formData.get("file");

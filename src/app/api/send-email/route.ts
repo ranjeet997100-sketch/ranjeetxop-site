@@ -1,5 +1,9 @@
+import { randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { getServerSession } from "next-auth";
 import nodemailer from "nodemailer";
+import { requireApiAuth } from "@/lib/auth";
+import { authOptions } from "@/lib/nextAuthOptions";
 import { SUPPORT_EMAIL } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -7,7 +11,78 @@ export const runtime = "nodejs";
 const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel Hobby safe)
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function encodeHeaderValue(value: string): string {
+  // Use RFC 2047 Base64 encoding when header contains non-ASCII characters
+  if (/^[\x20-\x7E]*$/.test(value)) {
+    return value.replace(/[\r\n]+/g, " ");
+  }
+  return `=?UTF-8?B?${Buffer.from(value, "utf8").toString("base64")}?=`;
+}
+
+function wrapBase64(b64: string): string {
+  return b64.replace(/.{1,76}/g, "$&\r\n").trimEnd();
+}
+
+function buildRfc2822Message(params: {
+  from: string;
+  to: string;
+  subject: string;
+  bodyText: string;
+  attachment?: {
+    filename: string;
+    content: Buffer;
+    contentType: string;
+  };
+}): string {
+  const { from, to, subject, bodyText, attachment } = params;
+  const commonHeaders = [
+    `From: ${from}`,
+    `To: ${to}`,
+    `Subject: ${encodeHeaderValue(subject)}`,
+    `MIME-Version: 1.0`,
+  ];
+
+  const encodedBody = wrapBase64(Buffer.from(bodyText, "utf8").toString("base64"));
+
+  if (!attachment) {
+    return [
+      ...commonHeaders,
+      `Content-Type: text/plain; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
+      "",
+      encodedBody,
+    ].join("\r\n");
+  }
+
+  const boundary = `----=_Part_${randomBytes(12).toString("hex")}`;
+  const safeFilename = attachment.filename.replace(/["\r\n]/g, "");
+  const encodedAttachment = wrapBase64(attachment.content.toString("base64"));
+
+  return [
+    ...commonHeaders,
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    `Content-Type: text/plain; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    "",
+    encodedBody,
+    "",
+    `--${boundary}`,
+    `Content-Type: ${attachment.contentType}; name="${safeFilename}"`,
+    `Content-Disposition: attachment; filename="${safeFilename}"`,
+    `Content-Transfer-Encoding: base64`,
+    "",
+    encodedAttachment,
+    "",
+    `--${boundary}--`,
+  ].join("\r\n");
+}
+
 export async function POST(req: NextRequest) {
+  const authError = await requireApiAuth();
+  if (authError) return authError;
+
   try {
     const formData = await req.formData();
 
@@ -15,55 +90,6 @@ export async function POST(req: NextRequest) {
     const subject = String(formData.get("subject") ?? "").trim();
     const bodyText = String(formData.get("body") ?? "").trim();
     const senderName = String(formData.get("senderName") ?? "").trim();
-
-    // Per-user Gmail credentials (preferred); fallback strictly to server env if omitted
-    const userGmail = String(formData.get("senderGmail") ?? "").trim();
-    const userAppPassword = String(formData.get("senderAppPassword") ?? "")
-      .replace(/\s+/g, "")
-      .trim();
-
-    const usingUserCredentials = Boolean(userGmail && userAppPassword);
-
-    if (userGmail && !userAppPassword) {
-      return NextResponse.json(
-        {
-          error:
-            "Please enter your 16-character Gmail App Password along with your Gmail address.",
-        },
-        { status: 400 }
-      );
-    }
-
-    if (!userGmail && userAppPassword) {
-      return NextResponse.json(
-        { error: "Please enter your Gmail address along with your App Password." },
-        { status: 400 }
-      );
-    }
-
-    const smtpUser = usingUserCredentials
-      ? userGmail
-      : (process.env.GMAIL_USER || SUPPORT_EMAIL).trim();
-    const smtpPass = usingUserCredentials
-      ? userAppPassword
-      : (process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "").trim();
-
-    if (!smtpUser || !EMAIL_REGEX.test(smtpUser)) {
-      return NextResponse.json(
-        { error: "Please provide a valid sender Gmail address." },
-        { status: 400 }
-      );
-    }
-
-    if (!smtpPass) {
-      return NextResponse.json(
-        {
-          error:
-            "No Gmail App Password configured. Enter your Gmail & 16-character App Password in the 'Connect Your Gmail' panel to send.",
-        },
-        { status: 400 }
-      );
-    }
 
     if (!to || !EMAIL_REGEX.test(to)) {
       return NextResponse.json(
@@ -86,27 +112,26 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const attachment = formData.get("attachment");
-    const attachments: Array<{
-      filename: string;
-      content: Buffer;
-      contentType: string;
-    }> = [];
+    const attachmentField = formData.get("attachment");
+    let parsedAttachment:
+      | { filename: string; content: Buffer; contentType: string }
+      | undefined;
 
-    if (attachment instanceof File && attachment.size > 0) {
-      if (attachment.size > MAX_ATTACHMENT_BYTES) {
+    if (attachmentField instanceof File && attachmentField.size > 0) {
+      if (attachmentField.size > MAX_ATTACHMENT_BYTES) {
         return NextResponse.json(
           { error: "Attachment exceeds the 4 MB serverless upload limit." },
           { status: 400 }
         );
       }
 
-      const lowerName = attachment.name.toLowerCase();
+      const lowerName = attachmentField.name.toLowerCase();
       const isPdf =
-        lowerName.endsWith(".pdf") || attachment.type === "application/pdf";
+        lowerName.endsWith(".pdf") ||
+        attachmentField.type === "application/pdf";
       const isDocx =
         lowerName.endsWith(".docx") ||
-        attachment.type ===
+        attachmentField.type ===
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
       if (!isPdf && !isDocx) {
@@ -116,14 +141,85 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const buffer = Buffer.from(await attachment.arrayBuffer());
-      attachments.push({
-        filename: attachment.name,
-        content: buffer,
+      parsedAttachment = {
+        filename: attachmentField.name,
+        content: Buffer.from(await attachmentField.arrayBuffer()),
         contentType: isPdf
           ? "application/pdf"
           : "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      };
+    }
+
+    // 1. Primary path: Send via signed-in user's Google OAuth Gmail API (gmail.send)
+    const session = await getServerSession(authOptions);
+    if (session?.accessToken && !session.error) {
+      const oauthEmail = session.user?.email || "me";
+      const fromHeader = senderName
+        ? `"${senderName.replace(/["\r\n]/g, "")}" <${oauthEmail}>`
+        : oauthEmail;
+
+      const rawMime = buildRfc2822Message({
+        from: fromHeader,
+        to,
+        subject,
+        bodyText,
+        attachment: parsedAttachment,
       });
+
+      const rawBase64Url = Buffer.from(rawMime, "utf8").toString("base64url");
+
+      const gmailRes = await fetch(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${session.accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ raw: rawBase64Url }),
+        }
+      );
+
+      const gmailJson = (await gmailRes.json()) as {
+        id?: string;
+        error?: { message?: string };
+      };
+
+      if (!gmailRes.ok) {
+        return NextResponse.json(
+          {
+            error:
+              gmailJson.error?.message ||
+              `Gmail API error (${gmailRes.status}). Try reconnecting Google.`,
+          },
+          { status: gmailRes.status === 401 ? 401 : 502 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        messageId: gmailJson.id,
+        sentAt: new Date().toISOString(),
+        from: oauthEmail,
+        mode: "google-oauth",
+        attachmentName: parsedAttachment?.filename ?? null,
+      });
+    }
+
+    // 2. Fallback path: Nodemailer Gmail SMTP strictly when no Google OAuth session exists
+    const smtpUser = (process.env.GMAIL_USER || SUPPORT_EMAIL).trim();
+    const smtpPass = (process.env.GMAIL_APP_PASSWORD || "")
+      .replace(/\s+/g, "")
+      .trim();
+
+    if (!smtpPass) {
+      return NextResponse.json(
+        {
+          error:
+            "Please click 'Connect Gmail with Google' before sending emails (no fallback SMTP password is configured).",
+        },
+        { status: 400 }
+      );
     }
 
     const transporter = nodemailer.createTransport({
@@ -137,7 +233,7 @@ export async function POST(req: NextRequest) {
     });
 
     const fromField = senderName
-      ? `"${senderName.replace(/"/g, "")}" <${smtpUser}>`
+      ? `"${senderName.replace(/["\r\n]/g, "")}" <${smtpUser}>`
       : smtpUser;
 
     const info = await transporter.sendMail({
@@ -146,7 +242,7 @@ export async function POST(req: NextRequest) {
       replyTo: smtpUser,
       subject,
       text: bodyText,
-      attachments,
+      attachments: parsedAttachment ? [parsedAttachment] : [],
     });
 
     return NextResponse.json({
@@ -154,13 +250,12 @@ export async function POST(req: NextRequest) {
       messageId: info.messageId,
       sentAt: new Date().toISOString(),
       from: smtpUser,
-      to,
-      mode: usingUserCredentials ? "user" : "server-fallback",
-      attachmentName: attachments[0]?.filename ?? null,
+      mode: "smtp-fallback",
+      attachmentName: parsedAttachment?.filename ?? null,
     });
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : "Failed to send email via Gmail SMTP.";
+      err instanceof Error ? err.message : "Failed to send email.";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

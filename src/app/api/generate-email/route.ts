@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { requireApiAuth } from "@/lib/auth";
 import {
   extractJsonFromModelText,
   GEMINI_MODEL,
@@ -38,6 +39,9 @@ const EMAIL_RESPONSE_SCHEMA = {
 };
 
 export async function POST(req: NextRequest) {
+  const authError = await requireApiAuth();
+  if (authError) return authError;
+
   try {
     const body = (await req.json()) as GenerateEmailRequest;
     const companyName = body.companyName?.trim() ?? "";

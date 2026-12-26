@@ -73,11 +73,6 @@ export interface GeneratedEmailResult {
   body: string;
 }
 
-export interface GmailCredentials {
-  email: string;
-  appPassword: string;
-}
-
 export const DEFAULT_CATEGORIES = [
   "FinTech",
   "Finance",
