@@ -34,6 +34,7 @@ import {
   HrContact,
   JdMatchResult,
   SavedTailoredResumeMeta,
+  SubjectLineOption,
   SUPPORT_EMAIL,
   UserResumeProfile,
 } from "@/lib/types";
@@ -56,6 +57,7 @@ interface EmailComposerPanelProps {
   credits: number;
   followUpContext: FollowUpContext | null;
   onClearFollowUpContext: () => void;
+  onRecordSentEmail: () => Promise<void>;
   onDeductCredits: (cost: number) => Promise<void>;
   onOpenBuyCredits: () => void;
   onUpdateContactStatus: (
@@ -80,6 +82,7 @@ export default function EmailComposerPanel({
   credits,
   followUpContext,
   onClearFollowUpContext,
+  onRecordSentEmail,
   onDeductCredits,
   onOpenBuyCredits,
   onUpdateContactStatus,
@@ -112,6 +115,9 @@ export default function EmailComposerPanel({
 
   const [generating, setGenerating] = useState(false);
   const [sending, setSending] = useState(false);
+  const [sendingTest, setSendingTest] = useState(false);
+  const [loadingSubjects, setLoadingSubjects] = useState(false);
+  const [subjectOptions, setSubjectOptions] = useState<SubjectLineOption[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [sendSuccess, setSendSuccess] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -189,6 +195,7 @@ export default function EmailComposerPanel({
     setCategory(selectedContact.category);
     setError(null);
     setSendSuccess(null);
+    setSubjectOptions([]);
     setJdResult(null);
     setJdError(null);
     if (followUpContext && followUpContext.contactId !== selectedContact.id) {
@@ -401,8 +408,9 @@ export default function EmailComposerPanel({
           );
         }
       } else {
-        // Deduct exactly 5 credits ONLY after HTTP 200 success
+        // Deduct exactly 5 credits & increment daily cap ONLY after HTTP 200 success
         await onDeductCredits(EMAIL_CREDIT_COST);
+        await onRecordSentEmail();
         const sentAt = data.sentAt || new Date().toISOString();
         setSendSuccess(
           `Sent from ${data.from || session?.user?.email || SUPPORT_EMAIL} to ${maskEmail(
@@ -428,6 +436,108 @@ export default function EmailComposerPanel({
       }
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleGenerateSubjectLines() {
+    if (!companyName.trim()) {
+      setError("Please select or enter a target Company Name first.");
+      return;
+    }
+
+    setLoadingSubjects(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/generate-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "subjects",
+          companyName,
+          role: role || userProfile?.defaultRole || "",
+          tone,
+          resumeText: baseResumeText,
+          resumeSummary: userProfile?.summary || "",
+          senderName:
+            senderName || userProfile?.fullName || session?.user?.name || "",
+        }),
+      });
+      const data = (await res.json()) as {
+        subjects?: SubjectLineOption[];
+        error?: string;
+      };
+      if (!res.ok || !data.subjects) {
+        setError(data.error || "Failed to generate subject line options.");
+      } else {
+        setSubjectOptions(data.subjects);
+      }
+    } catch {
+      setError("Network error while generating subject line options.");
+    } finally {
+      setLoadingSubjects(false);
+    }
+  }
+
+  async function handleSendTestEmailToMyself() {
+    const selfEmail = session?.user?.email?.trim();
+    if (!selfEmail) {
+      setError(
+        "Connect your Gmail account with Google first so we can send a free test email to yourself."
+      );
+      return;
+    }
+    if (!subject.trim() || !body.trim()) {
+      setError(
+        "Generate or write a Subject and Body before sending a test email to yourself."
+      );
+      return;
+    }
+
+    setSendingTest(true);
+    setError(null);
+    setSendSuccess(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("to", selfEmail);
+      formData.append(
+        "subject",
+        subject.trim().startsWith("[TEST]")
+          ? subject.trim()
+          : `[TEST] ${subject.trim()}`
+      );
+      formData.append("body", body.trim());
+      if (senderName.trim()) {
+        formData.append("senderName", senderName.trim());
+      }
+      if (attachedFile) {
+        formData.append("attachment", attachedFile);
+      }
+
+      const res = await fetch("/api/send-email", {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = (await res.json()) as {
+        success?: boolean;
+        attachmentName?: string | null;
+        error?: string;
+      };
+
+      if (!res.ok || !data.success) {
+        setError(data.error || "Failed to send test email.");
+      } else {
+        setSendSuccess(
+          `Test email sent to ${selfEmail} (0 credits used, contact status unchanged)${
+            data.attachmentName ? ` with "${data.attachmentName}"` : ""
+          }.`
+        );
+      }
+    } catch {
+      setError("Network error while sending test email.");
+    } finally {
+      setSendingTest(false);
     }
   }
 
@@ -990,12 +1100,32 @@ export default function EmailComposerPanel({
 
             <div className="mt-4 space-y-4">
               <div>
-                <label
-                  htmlFor="email-subject"
-                  className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-                >
-                  Subject Line
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="email-subject"
+                    className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
+                  >
+                    Subject Line
+                  </label>
+                  <button
+                    type="button"
+                    disabled={loadingSubjects || !companyName.trim()}
+                    onClick={handleGenerateSubjectLines}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    {loadingSubjects ? (
+                      <>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Generating...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3 w-3" />
+                        Generate 3 Subject Lines
+                      </>
+                    )}
+                  </button>
+                </div>
                 <input
                   id="email-subject"
                   type="text"
@@ -1004,6 +1134,33 @@ export default function EmailComposerPanel({
                   placeholder="Application for [Role] — [Company Name]"
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-medium text-slate-950 placeholder:font-normal placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                 />
+
+                {subjectOptions.length > 0 && (
+                  <div className="mt-2.5 grid gap-2 sm:grid-cols-3">
+                    {subjectOptions.map((opt) => {
+                      const active = subject.trim() === opt.subject.trim();
+                      return (
+                        <button
+                          key={opt.style}
+                          type="button"
+                          onClick={() => setSubject(opt.subject)}
+                          className={`rounded-xl border p-2.5 text-left transition-all ${
+                            active
+                              ? "border-indigo-600 bg-indigo-50 ring-1 ring-indigo-600/30"
+                              : "border-slate-200 bg-slate-50/70 hover:border-slate-300 hover:bg-white"
+                          }`}
+                        >
+                          <span className="block text-[10px] font-bold uppercase tracking-wider text-indigo-700">
+                            {opt.style}
+                          </span>
+                          <span className="mt-0.5 block text-xs font-medium leading-snug text-slate-900">
+                            {opt.subject}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1146,30 +1303,59 @@ export default function EmailComposerPanel({
                     Buy Credits
                   </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={
-                    sending ||
-                    credits < EMAIL_CREDIT_COST ||
-                    !effectiveRecipientEmail ||
-                    !subject.trim() ||
-                    !body.trim()
-                  }
-                  onClick={handleSendEmail}
-                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {sending ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Sending via Gmail...
-                    </>
-                  ) : (
-                    <>
-                      <Send className="h-4 w-4" />
-                      Send Email ({EMAIL_CREDIT_COST} Credits)
-                    </>
-                  )}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      sendingTest ||
+                      sending ||
+                      !googleConnected ||
+                      !subject.trim() ||
+                      !body.trim()
+                    }
+                    onClick={handleSendTestEmailToMyself}
+                    title="Send a free test copy to your own Gmail inbox (0 credits)"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {sendingTest ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Sending Test...
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="h-3.5 w-3.5 text-indigo-600" />
+                        Send Test Email to Myself (0 cr)
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      sending ||
+                      sendingTest ||
+                      credits < EMAIL_CREDIT_COST ||
+                      !effectiveRecipientEmail ||
+                      !subject.trim() ||
+                      !body.trim()
+                    }
+                    onClick={handleSendEmail}
+                    className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {sending ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Sending via Gmail...
+                      </>
+                    ) : (
+                      <>
+                        <Send className="h-4 w-4" />
+                        Send Email ({EMAIL_CREDIT_COST} Credits)
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

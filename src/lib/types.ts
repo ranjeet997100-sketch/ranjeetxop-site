@@ -14,6 +14,29 @@ export interface JdMatchResult {
   verdict: string;
 }
 
+export interface SubjectLineOption {
+  style: "Direct & Formal" | "Achievement-Led" | "Short & Punchy";
+  subject: string;
+}
+
+export interface DailySendStats {
+  date: string; // YYYY-MM-DD
+  sentCount: number;
+  dailyLimit: number; // default 25, editable up to 50
+  history: Record<string, number>; // YYYY-MM-DD -> sent count
+}
+
+export interface WorkspaceBackupPayload {
+  version: 1;
+  exportedAt: string;
+  userEmail: string | null;
+  contacts: HrContact[];
+  importedSummary: ImportedSummaryMetrics | null;
+  userProfile: UserResumeProfile | null;
+  outreachNotes: string;
+  dailyStats: DailySendStats;
+}
+
 export type EmailTone = "Formal" | "Concise" | "Follow-up";
 
 export type BaseResumeFormat = "pdf" | "docx" | "txt";

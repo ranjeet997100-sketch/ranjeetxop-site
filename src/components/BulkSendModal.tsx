@@ -10,11 +10,13 @@ import {
   Pause,
   Play,
   Send,
+  ShieldAlert,
   SkipForward,
   Square,
   X,
 } from "lucide-react";
 import { EMAIL_CREDIT_COST } from "@/lib/credits";
+import { getRecentCompanyContactDays } from "@/lib/excel";
 import { extractHrFirstName, maskEmail, splitFullName } from "@/lib/format";
 import { buildRenamedOriginalResumeFile } from "@/lib/resumeBuilder";
 import {
@@ -24,6 +26,7 @@ import {
 } from "@/lib/resumeStore";
 import {
   ContactStatus,
+  DailySendStats,
   GeneratedEmailResult,
   HrContact,
   SavedTailoredResumeMeta,
@@ -43,13 +46,17 @@ interface BulkLogEntry {
 interface BulkSendModalProps {
   open: boolean;
   onClose: () => void;
+  allContacts: HrContact[];
   selectedContacts: HrContact[];
   credits: number;
+  dailyStats: DailySendStats;
   userKey: string;
   userProfile: UserResumeProfile | null;
   baseResumeMeta: StoredBaseResumeMeta | null;
   baseResumeBytes: Uint8Array | null;
   senderName: string;
+  onUpdateDailyLimit: (limit: number) => Promise<void>;
+  onRecordSentEmail: () => Promise<void>;
   onDeductCredits: (cost: number) => Promise<void>;
   onOpenBuyCredits: () => void;
   onUpdateContactStatus: (
@@ -75,13 +82,17 @@ function randomThrottleSeconds(): number {
 export default function BulkSendModal({
   open,
   onClose,
+  allContacts,
   selectedContacts,
   credits,
+  dailyStats,
   userKey,
   userProfile,
   baseResumeMeta,
   baseResumeBytes,
   senderName,
+  onUpdateDailyLimit,
+  onRecordSentEmail,
   onDeductCredits,
   onOpenBuyCredits,
   onUpdateContactStatus,
@@ -90,6 +101,9 @@ export default function BulkSendModal({
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pausedForCredits, setPausedForCredits] = useState(false);
+  const [pausedForDailyCap, setPausedForDailyCap] = useState(false);
+  const [includeDuplicateCompanies, setIncludeDuplicateCompanies] =
+    useState(false);
   const [currentCompany, setCurrentCompany] = useState<string | null>(null);
   const [currentStepLabel, setCurrentStepLabel] = useState<string>("");
   const [countdownSec, setCountdownSec] = useState<number>(0);
@@ -100,6 +114,8 @@ export default function BulkSendModal({
   const pausedRef = useRef(false);
   const stoppedRef = useRef(false);
   const creditsRef = useRef(credits);
+  const dailySentRef = useRef(dailyStats.sentCount);
+  const dailyLimitRef = useRef(dailyStats.dailyLimit);
 
   useEffect(() => {
     creditsRef.current = credits;
@@ -108,29 +124,77 @@ export default function BulkSendModal({
     }
   }, [credits, pausedForCredits]);
 
+  useEffect(() => {
+    dailySentRef.current = dailyStats.sentCount;
+    dailyLimitRef.current = dailyStats.dailyLimit;
+    if (pausedForDailyCap && dailyStats.sentCount < dailyStats.dailyLimit) {
+      setPausedForDailyCap(false);
+    }
+  }, [dailyStats.sentCount, dailyStats.dailyLimit, pausedForDailyCap]);
+
   // Reset UI when modal freshly opens (not while running)
   useEffect(() => {
     if (open && !running) {
       setTopError(null);
       setPausedForCredits(false);
+      setPausedForDailyCap(false);
     }
   }, [open, running]);
 
-  const { eligibleContacts, skippedContacts } = useMemo(() => {
-    const eligible: HrContact[] = [];
-    const skipped: Array<{ contact: HrContact; reason: string }> = [];
+  const recentCompanyDays = useMemo(
+    () => getRecentCompanyContactDays(allContacts, 14),
+    [allContacts]
+  );
 
-    for (const c of selectedContacts) {
-      if (SKIP_STATUSES.has(c.status)) {
-        skipped.push({ contact: c, reason: `Already ${c.status}` });
-      } else if (!c.hrEmail?.trim()) {
-        skipped.push({ contact: c, reason: "Missing HR email" });
-      } else {
+  const { eligibleContacts, skippedContacts, duplicateCompanySkippedCount } =
+    useMemo(() => {
+      const eligible: HrContact[] = [];
+      const skipped: Array<{ contact: HrContact; reason: string }> = [];
+      const seenBatchCompanies = new Set<string>();
+      let dupCompanyCount = 0;
+
+      for (const c of selectedContacts) {
+        if (SKIP_STATUSES.has(c.status)) {
+          skipped.push({ contact: c, reason: `Already ${c.status}` });
+          continue;
+        }
+        if (!c.hrEmail?.trim()) {
+          skipped.push({ contact: c, reason: "Missing HR email" });
+          continue;
+        }
+
+        const coKey = c.companyName.trim().toLowerCase();
+        const recentDays = coKey ? recentCompanyDays.get(coKey) : undefined;
+
+        if (!includeDuplicateCompanies && coKey) {
+          if (recentDays !== undefined) {
+            dupCompanyCount++;
+            skipped.push({
+              contact: c,
+              reason: `Company contacted ${recentDays}d ago (double-email protection)`,
+            });
+            continue;
+          }
+          if (seenBatchCompanies.has(coKey)) {
+            dupCompanyCount++;
+            skipped.push({
+              contact: c,
+              reason: "Duplicate company in same batch",
+            });
+            continue;
+          }
+        }
+
+        if (coKey) seenBatchCompanies.add(coKey);
         eligible.push(c);
       }
-    }
-    return { eligibleContacts: eligible, skippedContacts: skipped };
-  }, [selectedContacts]);
+
+      return {
+        eligibleContacts: eligible,
+        skippedContacts: skipped,
+        duplicateCompanySkippedCount: dupCompanyCount,
+      };
+    }, [selectedContacts, recentCompanyDays, includeDuplicateCompanies]);
 
   if (!open) return null;
 
@@ -230,6 +294,27 @@ export default function BulkSendModal({
 
       const okAfterPause = await waitWhilePaused();
       if (!okAfterPause) break;
+
+      // Auto-pause if daily Gmail deliverability cap is reached
+      if (dailySentRef.current >= dailyLimitRef.current) {
+        pausedRef.current = true;
+        setPaused(true);
+        setPausedForDailyCap(true);
+        setCurrentStepLabel(
+          `Paused — daily deliverability cap reached (${dailySentRef.current}/${dailyLimitRef.current})`
+        );
+
+        const resumed = await waitWhilePaused();
+        if (!resumed) break;
+        if (dailySentRef.current >= dailyLimitRef.current) {
+          i--;
+          pausedRef.current = true;
+          setPaused(true);
+          setPausedForDailyCap(true);
+          continue;
+        }
+        setPausedForDailyCap(false);
+      }
 
       // Auto-pause if credits drop below 5
       if (creditsRef.current < EMAIL_CREDIT_COST) {
@@ -365,10 +450,12 @@ export default function BulkSendModal({
             ...prev,
           ]);
         } else {
-          // Step 4: HTTP 200 success ONLY -> deduct 5 credits & mark Sent
+          // Step 4: HTTP 200 success ONLY -> deduct 5 credits, increment daily cap & mark Sent
           const sentAt = sendData.sentAt || new Date().toISOString();
           creditsRef.current = Math.max(0, creditsRef.current - EMAIL_CREDIT_COST);
+          dailySentRef.current = dailySentRef.current + 1;
           await onDeductCredits(EMAIL_CREDIT_COST);
+          await onRecordSentEmail();
           onUpdateContactStatus(contact.id, "Sent", sentAt, "");
 
           setLogs((prev) => [
@@ -516,6 +603,97 @@ export default function BulkSendModal({
             </p>
           </div>
         </div>
+
+        {/* Smart Gmail Deliverability Meter & Duplicate-Company Guardrail */}
+        <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+          {/* Daily Cap Meter */}
+          {(() => {
+            const ratio =
+              dailyStats.dailyLimit > 0
+                ? dailyStats.sentCount / dailyStats.dailyLimit
+                : 1;
+            const meterColor =
+              ratio >= 1
+                ? "bg-rose-600"
+                : ratio >= 0.7
+                  ? "bg-amber-500"
+                  : "bg-emerald-500";
+            const badgeStyle =
+              ratio >= 1
+                ? "text-rose-800 bg-rose-50 border-rose-200"
+                : ratio >= 0.7
+                  ? "text-amber-900 bg-amber-50 border-amber-200"
+                  : "text-emerald-800 bg-emerald-50 border-emerald-200";
+            return (
+              <div className={`rounded-xl border p-3 ${badgeStyle}`}>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    Daily Gmail Safety Cap
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {dailyStats.sentCount} / {dailyStats.dailyLimit}
+                  </span>
+                </div>
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/80">
+                  <div
+                    className={`h-full transition-all ${meterColor}`}
+                    style={{ width: `${Math.min(100, Math.round(ratio * 100))}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex items-center justify-between text-[11px]">
+                  <span>Max/day (10–50):</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={50}
+                    value={dailyStats.dailyLimit}
+                    onChange={(e) => {
+                      const v = Math.min(
+                        50,
+                        Math.max(10, Number(e.target.value) || 25)
+                      );
+                      void onUpdateDailyLimit(v);
+                    }}
+                    className="w-16 rounded border border-slate-300 bg-white px-2 py-0.5 text-right font-mono text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Same-Company Double-Email Toggle */}
+          <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+            <label className="flex cursor-pointer items-start gap-2 font-semibold text-slate-800">
+              <input
+                type="checkbox"
+                disabled={running}
+                checked={includeDuplicateCompanies}
+                onChange={(e) => setIncludeDuplicateCompanies(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-slate-950"
+              />
+              <span>Include duplicate companies (14d window)</span>
+            </label>
+            <p className="mt-1.5 text-[11px] text-slate-500">
+              {duplicateCompanySkippedCount > 0
+                ? `Auto-skipping ${duplicateCompanySkippedCount} same-company contact${
+                    duplicateCompanySkippedCount === 1 ? "" : "s"
+                  } to prevent double-emailing.`
+                : "Prevents emailing multiple HRs at the same company within 14 days."}
+            </p>
+          </div>
+        </div>
+
+        {pausedForDailyCap && (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-900">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-rose-600" />
+            <span>
+              Daily Gmail safety cap reached ({dailyStats.sentCount}/
+              {dailyStats.dailyLimit}). Stop for today to protect deliverability,
+              or raise the daily cap (max 50) and click Resume.
+            </span>
+          </div>
+        )}
 
         {!baseResumeMeta && (
           <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">

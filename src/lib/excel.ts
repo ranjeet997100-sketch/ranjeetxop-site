@@ -87,6 +87,39 @@ export function isFollowUpDue(contact: HrContact): boolean {
   return days !== null && days >= 7;
 }
 
+/**
+ * Maps normalized companyName -> days since most recent Sent email at that company
+ * within the last 14 days (used to warn and prevent double-emailing the same company).
+ */
+export function getRecentCompanyContactDays(
+  contacts: HrContact[],
+  windowDays = 14
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const c of contacts) {
+    if (
+      c.status !== "Sent" &&
+      c.status !== "Replied" &&
+      c.status !== "Interview"
+    ) {
+      continue;
+    }
+    const companyKey = c.companyName.trim().toLowerCase();
+    if (!companyKey) continue;
+
+    const days = getDaysSinceSent(c.sentAt);
+    // If marked Sent/Replied/Interview without a timestamp, treat as 0d (recently contacted)
+    const effectiveDays = days === null ? 0 : days;
+    if (effectiveDays <= windowDays) {
+      const existing = map.get(companyKey);
+      if (existing === undefined || effectiveDays < existing) {
+        map.set(companyKey, effectiveDays);
+      }
+    }
+  }
+  return map;
+}
+
 function getColumnValue(
   row: Record<string, unknown>,
   candidates: string[]
@@ -274,20 +307,31 @@ export async function fetchPreloadedContacts(): Promise<ParsedWorkbookResult> {
 
 export function exportContactsToExcel(
   contacts: HrContact[],
-  filename = DEFAULT_EXCEL_FILENAME
+  filename = DEFAULT_EXCEL_FILENAME,
+  includeFullReportColumns = false
 ): void {
   const metrics = computeContactMetrics(contacts);
 
-  const contactRows = contacts.map((c, idx) => ({
-    "S.No.": idx + 1,
-    "Company Name": c.companyName,
-    "HR Email": c.hrEmail,
-    "Corporate Office Location": c.corporateOfficeLocation,
-    Role: c.role,
-    Category: c.category,
-    Status: c.status,
-    "Sent At": c.sentAt,
-  }));
+  const contactRows = contacts.map((c, idx) => {
+    const baseRow: Record<string, string | number> = {
+      "S.No.": idx + 1,
+      "Company Name": c.companyName,
+      "HR Email": c.hrEmail,
+      "Corporate Office Location": c.corporateOfficeLocation,
+      Role: c.role,
+      Category: c.category,
+      Status: c.status,
+      "Sent At": c.sentAt,
+    };
+
+    if (includeFullReportColumns) {
+      const days = c.status === "Sent" ? getDaysSinceSent(c.sentAt) : null;
+      baseRow["Follow-up Due"] = isFollowUpDue(c) ? "Yes (7d+)" : "No";
+      baseRow["Days Since Sent"] = days !== null ? days : "";
+    }
+
+    return baseRow;
+  });
 
   const contactsSheet = XLSX.utils.json_to_sheet(
     contactRows.length > 0
@@ -313,8 +357,9 @@ export function exportContactsToExcel(
     { wch: 26 },
     { wch: 22 },
     { wch: 18 },
-    { wch: 12 },
+    { wch: 14 },
     { wch: 24 },
+    ...(includeFullReportColumns ? [{ wch: 16 }, { wch: 16 }] : []),
   ];
 
   const summaryRows = [
@@ -323,6 +368,7 @@ export function exportContactsToExcel(
     { Metric: "Total Contact Rows", Value: metrics.totalRows },
     { Metric: "Duplicate Emails Detected", Value: metrics.duplicateEmailCount },
     { Metric: "Emails Sent", Value: metrics.sentCount },
+    { Metric: "Follow-up Due (7d+)", Value: metrics.followUpDueCount },
     { Metric: "Replied", Value: metrics.repliedCount },
     { Metric: "Interview", Value: metrics.interviewCount },
     { Metric: "Bounced", Value: metrics.bouncedCount },

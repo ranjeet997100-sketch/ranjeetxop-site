@@ -1,11 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { signIn, signOut, useSession } from "next-auth/react";
 import {
+  BarChart3,
   CheckCircle2,
   Coins,
+  Database,
   FileSpreadsheet,
   Lock,
   LogOut,
@@ -14,9 +16,12 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
+import AnalyticsPanel from "@/components/AnalyticsPanel";
 import BulkSendModal from "@/components/BulkSendModal";
 import BuyCreditsModal from "@/components/BuyCreditsModal";
 import ContactManagerPanel from "@/components/ContactManagerPanel";
+import DataBackupModal from "@/components/DataBackupModal";
+import PublicTrustHero from "@/components/PublicTrustHero";
 import ResumeTailorPanel from "@/components/ResumeTailorPanel";
 import EmailComposerPanel, {
   FollowUpContext,
@@ -24,25 +29,32 @@ import EmailComposerPanel, {
 import { fetchPreloadedContacts } from "@/lib/excel";
 import { maskEmail } from "@/lib/format";
 import {
+  createDefaultDailyStats,
+  getTodayDateKey,
   getUserNamespace,
   getUserStorageKey,
   loadAllTailoredResumesMeta,
   loadBaseResume,
-  loadUserCredits,
+  loadDailySendStats,
   loadUserProfile,
+  loadUserWallet,
+  saveDailySendStats,
   saveUserCredits,
+  saveUserProfile,
 } from "@/lib/resumeStore";
 import {
   ContactStatus,
+  DailySendStats,
   HrContact,
   ImportedSummaryMetrics,
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
   SUPPORT_EMAIL,
   UserResumeProfile,
+  WorkspaceBackupPayload,
 } from "@/lib/types";
 
-type ActiveTab = "contacts" | "tailor" | "compose";
+type ActiveTab = "contacts" | "tailor" | "compose" | "analytics";
 
 export default function OutreachWorkspace() {
   const { data: session, status: sessionStatus } = useSession();
@@ -83,12 +95,34 @@ export default function OutreachWorkspace() {
   // Shared notes piped into Email Composer
   const [tailoredNotes, setTailoredNotes] = useState("");
 
-  // Per-Gmail prepaid credit balance, Razorpay modal, Bulk Send modal & Follow-up context
+  // Per-Gmail prepaid credit balance, daily safety stats & modals
   const [credits, setCredits] = useState<number>(0);
+  const [creditsUsed, setCreditsUsed] = useState<number>(0);
+  const [dailyStats, setDailyStats] = useState<DailySendStats>(() =>
+    createDefaultDailyStats()
+  );
   const [buyCreditsOpen, setBuyCreditsOpen] = useState(false);
   const [bulkSendOpen, setBulkSendOpen] = useState(false);
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [heroDismissed, setHeroDismissed] = useState(false);
   const [followUpContext, setFollowUpContext] =
     useState<FollowUpContext | null>(null);
+
+  const creditsRef = useRef(credits);
+  const creditsUsedRef = useRef(creditsUsed);
+  const dailyStatsRef = useRef(dailyStats);
+
+  useEffect(() => {
+    creditsRef.current = credits;
+  }, [credits]);
+
+  useEffect(() => {
+    creditsUsedRef.current = creditsUsed;
+  }, [creditsUsed]);
+
+  useEffect(() => {
+    dailyStatsRef.current = dailyStats;
+  }, [dailyStats]);
 
   const googleConnected = Boolean(
     session?.user?.email && session?.accessToken && !session?.error
@@ -162,19 +196,26 @@ export default function OutreachWorkspace() {
         setLoadingDefaultData(false);
       }
 
-      const [profile, base, savedTailored, savedCredits] = await Promise.all([
-        loadUserProfile(userKey),
-        loadBaseResume(userKey),
-        loadAllTailoredResumesMeta(userKey),
-        loadUserCredits(userKey),
-      ]);
+      const [profile, base, savedTailored, wallet, savedDailyStats] =
+        await Promise.all([
+          loadUserProfile(userKey),
+          loadBaseResume(userKey),
+          loadAllTailoredResumesMeta(userKey),
+          loadUserWallet(userKey),
+          loadDailySendStats(userKey),
+        ]);
 
       if (!cancelled) {
         setUserProfile(profile);
         setBaseResumeMeta(base.meta);
         setBaseResumeBytes(base.bytes);
         setTailoredResumes(savedTailored);
-        setCredits(savedCredits);
+        setCredits(wallet.credits);
+        setCreditsUsed(wallet.creditsUsed);
+        creditsRef.current = wallet.credits;
+        creditsUsedRef.current = wallet.creditsUsed;
+        setDailyStats(savedDailyStats);
+        dailyStatsRef.current = savedDailyStats;
         setHydratedKey(userKey);
       }
     }
@@ -307,20 +348,95 @@ export default function OutreachWorkspace() {
 
   const handleAddCredits = useCallback(
     async (creditsToAdd: number) => {
-      const next = Math.max(0, credits + Math.floor(creditsToAdd));
+      const next = Math.max(0, creditsRef.current + Math.floor(creditsToAdd));
+      creditsRef.current = next;
       setCredits(next);
-      await saveUserCredits(userKey, next);
+      await saveUserCredits(userKey, next, creditsUsedRef.current);
     },
-    [credits, userKey]
+    [userKey]
   );
 
   const handleDeductCredits = useCallback(
     async (cost: number) => {
-      const next = Math.max(0, credits - Math.floor(cost));
+      const safeCost = Math.max(0, Math.floor(cost));
+      const next = Math.max(0, creditsRef.current - safeCost);
+      const nextUsed = creditsUsedRef.current + safeCost;
+      creditsRef.current = next;
+      creditsUsedRef.current = nextUsed;
       setCredits(next);
-      await saveUserCredits(userKey, next);
+      setCreditsUsed(nextUsed);
+      await saveUserCredits(userKey, next, nextUsed);
     },
-    [credits, userKey]
+    [userKey]
+  );
+
+  const handleRecordSentEmail = useCallback(async () => {
+    const today = getTodayDateKey();
+    const prev = dailyStatsRef.current;
+    const baseCount = prev.date === today ? prev.sentCount : 0;
+    const nextSentCount = baseCount + 1;
+    const nextHistory = {
+      ...(prev.history ?? {}),
+      [today]: (prev.history?.[today] ?? 0) + 1,
+    };
+    const nextStats: DailySendStats = {
+      date: today,
+      sentCount: nextSentCount,
+      dailyLimit: prev.dailyLimit,
+      history: nextHistory,
+    };
+    dailyStatsRef.current = nextStats;
+    setDailyStats(nextStats);
+    await saveDailySendStats(userKey, nextStats);
+  }, [userKey]);
+
+  const handleUpdateDailyLimit = useCallback(
+    async (limit: number) => {
+      const safeLimit = Math.min(50, Math.max(10, Math.floor(limit || 25)));
+      const nextStats: DailySendStats = {
+        ...dailyStatsRef.current,
+        dailyLimit: safeLimit,
+      };
+      dailyStatsRef.current = nextStats;
+      setDailyStats(nextStats);
+      await saveDailySendStats(userKey, nextStats);
+    },
+    [userKey]
+  );
+
+  const handleRestoreBackup = useCallback(
+    async (payload: WorkspaceBackupPayload) => {
+      setContacts(payload.contacts);
+      if (payload.contacts[0]) {
+        setSelectedContactId(payload.contacts[0].id);
+      }
+      setCheckedContactIds([]);
+      setImportedSummary(payload.importedSummary);
+      setTailoredNotes(payload.outreachNotes || "");
+
+      if (payload.userProfile) {
+        setUserProfile(payload.userProfile);
+        await saveUserProfile(userKey, payload.userProfile);
+      }
+
+      const savedStats = await saveDailySendStats(userKey, payload.dailyStats);
+      dailyStatsRef.current = savedStats;
+      setDailyStats(savedStats);
+
+      try {
+        localStorage.setItem(
+          getUserStorageKey(userKey, "contacts"),
+          JSON.stringify(payload.contacts)
+        );
+        localStorage.setItem(
+          getUserStorageKey(userKey, "summary"),
+          JSON.stringify(payload.importedSummary)
+        );
+      } catch {
+        // ignore quota errors
+      }
+    },
+    [userKey]
   );
 
   function handleConnectGoogle() {
@@ -396,10 +512,31 @@ export default function OutreachWorkspace() {
               <Send className="h-3.5 w-3.5" />
               Email &amp; Send
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("analytics")}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                activeTab === "analytics"
+                  ? "bg-white text-slate-950 shadow-2xs"
+                  : "text-slate-600 hover:text-slate-950"
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              Analytics
+            </button>
           </nav>
 
-          {/* Right Controls: Credit Wallet, Google OAuth & PIN Lock */}
+          {/* Right Controls: Credit Wallet, Backup, Google OAuth & PIN Lock */}
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBackupOpen(true)}
+              title="Export or import workspace backup"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50"
+            >
+              <Database className="h-3.5 w-3.5 text-indigo-600" />
+              Backup
+            </button>
             {/* Credit Wallet Badge + Buy Credits */}
             <div className="inline-flex items-center overflow-hidden rounded-xl border border-amber-200 bg-amber-50/90">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 font-mono text-xs font-bold text-amber-950 tabular-nums">
@@ -512,6 +649,16 @@ export default function OutreachWorkspace() {
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
+        {/* Public Landing & Trust Hero (Shown when Google is not yet connected) */}
+        {!googleConnected && !heroDismissed && sessionStatus !== "loading" && (
+          <div className="mb-6">
+            <PublicTrustHero
+              onConnectGoogle={handleConnectGoogle}
+              onDismiss={() => setHeroDismissed(true)}
+            />
+          </div>
+        )}
+
         {activeTab === "contacts" && (
           <ContactManagerPanel
             contacts={contacts}
@@ -571,9 +718,20 @@ export default function OutreachWorkspace() {
             credits={credits}
             followUpContext={followUpContext}
             onClearFollowUpContext={handleClearFollowUpContext}
+            onRecordSentEmail={handleRecordSentEmail}
             onDeductCredits={handleDeductCredits}
             onOpenBuyCredits={() => setBuyCreditsOpen(true)}
             onUpdateContactStatus={handleUpdateContactStatus}
+          />
+        )}
+
+        {activeTab === "analytics" && (
+          <AnalyticsPanel
+            contacts={contacts}
+            credits={credits}
+            creditsUsed={creditsUsed}
+            dailyStats={dailyStats}
+            onOpenBuyCredits={() => setBuyCreditsOpen(true)}
           />
         )}
       </main>
@@ -581,13 +739,17 @@ export default function OutreachWorkspace() {
       <BulkSendModal
         open={bulkSendOpen}
         onClose={() => setBulkSendOpen(false)}
+        allContacts={contacts}
         selectedContacts={checkedContacts}
         credits={credits}
+        dailyStats={dailyStats}
         userKey={userKey}
         userProfile={userProfile}
         baseResumeMeta={baseResumeMeta}
         baseResumeBytes={baseResumeBytes}
         senderName={userProfile?.fullName || session?.user?.name || ""}
+        onUpdateDailyLimit={handleUpdateDailyLimit}
+        onRecordSentEmail={handleRecordSentEmail}
         onDeductCredits={handleDeductCredits}
         onOpenBuyCredits={() => setBuyCreditsOpen(true)}
         onUpdateContactStatus={handleUpdateContactStatus}
@@ -597,6 +759,18 @@ export default function OutreachWorkspace() {
             ...prev.filter((item) => item.id !== meta.id),
           ])
         }
+      />
+
+      <DataBackupModal
+        open={backupOpen}
+        onClose={() => setBackupOpen(false)}
+        activeGmailEmail={activeGmailEmail}
+        contacts={contacts}
+        importedSummary={importedSummary}
+        userProfile={userProfile}
+        outreachNotes={tailoredNotes}
+        dailyStats={dailyStats}
+        onRestoreBackup={handleRestoreBackup}
       />
 
       <BuyCreditsModal

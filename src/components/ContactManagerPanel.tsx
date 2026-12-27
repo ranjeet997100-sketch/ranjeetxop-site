@@ -38,6 +38,7 @@ import {
   DEFAULT_EXCEL_FILENAME,
   exportContactsToExcel,
   getDaysSinceSent,
+  getRecentCompanyContactDays,
   isFollowUpDue,
   normalizeEmail,
   parseContactsFile,
@@ -61,6 +62,16 @@ type StatusFilterOption =
   | "Bounced"
   | "Failed"
   | "DUPLICATES";
+
+type QuickPresetId =
+  | "NONE"
+  | "FINTECH"
+  | "MUMBAI_TARGET"
+  | "READY_TO_SEND"
+  | "FOLLOW_UP_DUE";
+
+const FINTECH_MATCH_REGEX =
+  /fintech|pay|bank|broking|capital|wealth|paisa|cred|razor|groww|zerodha|upstox|angel|motilal|kotak|hdfc|icici|axis|bajaj|adp|arcesium|de shaw|jpmorgan|goldman|morgan|fis|fin/i;
 
 const INLINE_STATUS_OPTIONS: ContactStatus[] = [
   "Draft",
@@ -146,6 +157,7 @@ export default function ContactManagerPanel({
   const [locationFilter, setLocationFilter] = useState<string>("ALL");
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<StatusFilterOption>("ALL");
+  const [activePreset, setActivePreset] = useState<QuickPresetId>("NONE");
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -161,6 +173,10 @@ export default function ContactManagerPanel({
   const metrics = useMemo(() => computeContactMetrics(contacts), [contacts]);
   const duplicateEmails = useMemo(
     () => computeDuplicateEmailSet(contacts),
+    [contacts]
+  );
+  const recentCompanyDays = useMemo(
+    () => getRecentCompanyContactDays(contacts, 14),
     [contacts]
   );
 
@@ -220,6 +236,23 @@ export default function ContactManagerPanel({
       } else if (statusFilter !== "ALL" && c.status !== statusFilter) {
         return false;
       }
+
+      // One-Click Starter Filter Presets
+      if (activePreset === "FINTECH") {
+        const hay = `${c.companyName} ${c.category} ${c.role}`;
+        if (!FINTECH_MATCH_REGEX.test(hay)) return false;
+      } else if (activePreset === "MUMBAI_TARGET") {
+        if (!/mumbai|thane|navi mumbai/i.test(c.corporateOfficeLocation)) {
+          return false;
+        }
+      } else if (activePreset === "READY_TO_SEND") {
+        if (c.status !== "Draft") return false;
+        const coKey = c.companyName.trim().toLowerCase();
+        if (recentCompanyDays.has(coKey)) return false;
+      } else if (activePreset === "FOLLOW_UP_DUE") {
+        if (!isFollowUpDue(c)) return false;
+      }
+
       return true;
     });
   }, [
@@ -228,8 +261,21 @@ export default function ContactManagerPanel({
     locationFilter,
     categoryFilter,
     statusFilter,
+    activePreset,
     duplicateEmails,
+    recentCompanyDays,
   ]);
+
+  function togglePreset(preset: QuickPresetId) {
+    if (activePreset === preset) {
+      setActivePreset("NONE");
+      return;
+    }
+    setActivePreset(preset);
+    setLocationFilter("ALL");
+    setCategoryFilter("ALL");
+    setStatusFilter("ALL");
+  }
 
   useEffect(() => {
     onFilteredContactsChange(filteredContacts);
@@ -474,6 +520,45 @@ export default function ContactManagerPanel({
 
       {/* Action & Filter Card */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs sm:p-5">
+        {/* One-Click Starter Filter Presets */}
+        <div className="mb-3.5 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3.5">
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            <Sparkles className="h-3 w-3 text-emerald-600" />
+            Quick Presets:
+          </span>
+          {(
+            [
+              { id: "FINTECH", label: "High-Priority FinTech" },
+              { id: "MUMBAI_TARGET", label: "Mumbai (>8 LPA Target)" },
+              { id: "READY_TO_SEND", label: "Ready to Send (Uncontacted)" },
+              { id: "FOLLOW_UP_DUE", label: "Follow-up Due (7d+)" },
+            ] as const
+          ).map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => togglePreset(preset.id)}
+              className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                activePreset === preset.id
+                  ? "border-emerald-600 bg-emerald-600 text-white shadow-2xs"
+                  : "border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100"
+              }`}
+            >
+              {preset.label}
+            </button>
+          ))}
+          {activePreset !== "NONE" && (
+            <button
+              type="button"
+              onClick={() => setActivePreset("NONE")}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-900"
+            >
+              <X className="h-3 w-3" />
+              Reset
+            </button>
+          )}
+        </div>
+
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           {/* Search Input */}
           <div className="relative flex-1 lg:max-w-md">
@@ -939,6 +1024,13 @@ export default function ContactManagerPanel({
                   const followUpDue =
                     daysSinceSent !== null && daysSinceSent >= 7;
 
+                  const companyRecentDays =
+                    contact.status === "Draft" || contact.status === "Failed"
+                      ? recentCompanyDays.get(
+                          contact.companyName.trim().toLowerCase()
+                        )
+                      : undefined;
+
                   const linkedInUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(
                     `${contact.companyName} (HR OR Recruiter OR "Talent Acquisition")`
                   )}`;
@@ -983,6 +1075,14 @@ export default function ContactManagerPanel({
                             >
                               <FileCheck2 className="h-2.5 w-2.5" />
                               Resume
+                            </span>
+                          )}
+                          {companyRecentDays !== undefined && (
+                            <span
+                              title="Another HR contact at this company was already emailed within the last 14 days"
+                              className="inline-flex items-center gap-0.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900"
+                            >
+                              Company contacted {companyRecentDays}d ago
                             </span>
                           )}
                         </div>

@@ -7,11 +7,16 @@ import {
   getGeminiClient,
   sanitizePlainTextEmailBody,
 } from "@/lib/gemini";
-import { EmailTone, GeneratedEmailResult } from "@/lib/types";
+import {
+  EmailTone,
+  GeneratedEmailResult,
+  SubjectLineOption,
+} from "@/lib/types";
 
 export const runtime = "nodejs";
 
 interface GenerateEmailRequest {
+  mode?: "email" | "subjects";
   companyName?: string;
   hrFirstName?: string;
   corporateOfficeLocation?: string;
@@ -26,6 +31,67 @@ interface GenerateEmailRequest {
   skills?: string[];
   previousSentDate?: string;
   previousRole?: string;
+}
+
+const SUBJECTS_RESPONSE_SCHEMA = {
+  type: "object",
+  properties: {
+    subjects: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          style: {
+            type: "string",
+            enum: ["Direct & Formal", "Achievement-Led", "Short & Punchy"],
+          },
+          subject: {
+            type: "string",
+            description:
+              "Clean, high-open-rate plain-text email subject line with no quotes or markdown.",
+          },
+        },
+        required: ["style", "subject"],
+      },
+    },
+  },
+  required: ["subjects"],
+};
+
+function buildFallbackSubjects(params: {
+  companyName: string;
+  role: string;
+  senderName: string;
+  resumeText: string;
+}): SubjectLineOption[] {
+  const company = params.companyName || "Your Team";
+  const role = params.role || "Analyst";
+  const sender = params.senderName ? ` | ${params.senderName}` : "";
+
+  // Extract a real quantified metric from the resume if present
+  const metricMatch = params.resumeText.match(
+    /\b\d{1,3}(?:\.\d+)?%|\b\d{2,4}\+\s*(?:clients|accounts|companies|projects)/i
+  );
+  const metricSnippet = metricMatch
+    ? `${metricMatch[0]} Impact`
+    : "Proven Track Record";
+
+  const shortRole = role.split(/\s+/).slice(0, 2).join(" ");
+
+  return [
+    {
+      style: "Direct & Formal",
+      subject: `Application for ${role} – ${company}${sender}`,
+    },
+    {
+      style: "Achievement-Led",
+      subject: `${role} Candidate (${metricSnippet}) – ${company}`,
+    },
+    {
+      style: "Short & Punchy",
+      subject: `${shortRole} Application – ${company}`,
+    },
+  ];
 }
 
 const EMAIL_RESPONSE_SCHEMA = {
@@ -76,6 +142,73 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const targetRoleLabel =
+      previousRole ||
+      role ||
+      defaultRole ||
+      (category ? `${category} role` : "Analyst");
+
+    // Mode 1: Generate 3 A/B Subject Lines (Direct & Formal, Achievement-Led, Short & Punchy)
+    if (body.mode === "subjects") {
+      const fallbackSubjects = buildFallbackSubjects({
+        companyName,
+        role: targetRoleLabel,
+        senderName,
+        resumeText: resumeText || resumeSummary,
+      });
+
+      if (!process.env.GEMINI_API_KEY?.trim()) {
+        return NextResponse.json({ subjects: fallbackSubjects });
+      }
+
+      try {
+        const ai = getGeminiClient();
+        const interaction = await ai.interactions.create({
+          model: GEMINI_MODEL,
+          store: false,
+          system_instruction: [
+            "Generate exactly 3 distinct, high-open-rate HR outreach email subject lines in JSON:",
+            "1) 'Direct & Formal': clear role + company + candidate name.",
+            "2) 'Achievement-Led': incorporates ONE genuine quantified metric strictly found in the candidate's resume (never invent numbers).",
+            "3) 'Short & Punchy': mobile-friendly, strictly under 6 words.",
+            "Plain text only, no emojis, no quotes, no markdown.",
+          ].join(" "),
+          input: [
+            `Company: ${companyName}`,
+            `Target Role: ${targetRoleLabel}`,
+            senderName ? `Candidate Name: ${senderName}` : "",
+            tone === "Follow-up" ? "Context: Polite follow-up email" : "",
+            "",
+            resumeText
+              ? `=== RESUME ===\n${resumeText.slice(0, 8000)}`
+              : resumeSummary
+                ? `=== SUMMARY ===\n${resumeSummary.slice(0, 2000)}`
+                : "",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: SUBJECTS_RESPONSE_SCHEMA,
+          },
+        });
+
+        const parsed = extractJsonFromModelText<{
+          subjects?: SubjectLineOption[];
+        }>(interaction.output_text);
+
+        const valid =
+          Array.isArray(parsed.subjects) && parsed.subjects.length >= 3
+            ? parsed.subjects.slice(0, 3)
+            : fallbackSubjects;
+
+        return NextResponse.json({ subjects: valid });
+      } catch {
+        return NextResponse.json({ subjects: fallbackSubjects });
+      }
+    }
+
     const fallbackResult = buildDeterministicOutreachEmail({
       hrFirstName,
       companyName,
@@ -93,12 +226,6 @@ export async function POST(req: NextRequest) {
     if (!process.env.GEMINI_API_KEY?.trim()) {
       return NextResponse.json({ result: fallbackResult });
     }
-
-    const targetRoleLabel =
-      previousRole ||
-      role ||
-      defaultRole ||
-      (category ? `${category} role` : "relevant open roles");
 
     const isDatedFollowUp = tone === "Follow-up" && Boolean(previousSentDate);
 

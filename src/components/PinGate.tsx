@@ -4,8 +4,10 @@ import { FormEvent, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
+  Coins,
   Eye,
   EyeOff,
+  FileCheck2,
   Loader2,
   Lock,
   Mail,
@@ -57,21 +59,82 @@ export default function PinGate({ pinConfigured }: PinGateProps) {
 
   return (
     <div className="flex min-h-screen flex-col justify-between bg-slate-50 px-4 py-10">
-      <div className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center">
-        <div className="rounded-2xl border border-slate-200/90 bg-white p-7 shadow-sm sm:p-8">
-          <div className="flex items-center gap-3">
-            <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-950 text-white shadow-xs">
-              <Mail className="h-5 w-5 text-emerald-400" />
-            </span>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight text-slate-950">
-                HR Outreach Workspace
-              </h1>
-              <p className="text-xs text-slate-500">
-                Protected workspace · PIN authentication required
-              </p>
+      <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center">
+        <div className="grid items-center gap-6 lg:grid-cols-12">
+          {/* Compact Public Product Trust Overview */}
+          <div className="rounded-2xl border border-slate-800 bg-slate-950 p-6 text-white shadow-md sm:p-7 lg:col-span-7">
+            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-semibold text-emerald-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              HR Outreach Workspace · ranjeetxop.in
+            </div>
+            <h1 className="mt-3 text-xl font-bold tracking-tight text-white sm:text-2xl">
+              High-Conversion HR Outreach Directly From Your Gmail
+            </h1>
+            <p className="mt-2 text-xs leading-relaxed text-slate-300">
+              Manage your HR contact tracker, attach company-renamed untouched
+              resumes, check ATS JD fit, and send throttled outreach emails with
+              prepaid Razorpay credits.
+            </p>
+
+            <div className="mt-5 space-y-2.5">
+              <div className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+                <FileCheck2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                <div>
+                  <p className="text-xs font-semibold text-white">
+                    Zero-Modification Resume Renaming
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Forwards exact original bytes renamed as{" "}
+                    <code className="font-mono text-emerald-300">
+                      firstname_lastname_companyname_resume.pdf
+                    </code>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                <div>
+                  <p className="text-xs font-semibold text-white">
+                    One-Click Gmail OAuth (gmail.send Only)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Sends only user-initiated emails — never reads or stores
+                    your inbox.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-900/80 p-3">
+                <Coins className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <div>
+                  <p className="text-xs font-semibold text-white">
+                    Transparent Pay-As-You-Go Credits
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Starts at ₹50 for 10 emails (5 credits/email), up to 15% off
+                    on packs.
+                  </p>
+                </div>
+              </div>
             </div>
           </div>
+
+          {/* PIN Access Card */}
+          <div className="rounded-2xl border border-slate-200/90 bg-white p-7 shadow-sm sm:p-8 lg:col-span-5">
+            <div className="flex items-center gap-3">
+              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-slate-950 text-white shadow-xs">
+                <Mail className="h-5 w-5 text-emerald-400" />
+              </span>
+              <div>
+                <h2 className="text-base font-bold tracking-tight text-slate-950">
+                  Workspace Access
+                </h2>
+                <p className="text-xs text-slate-500">
+                  PIN authentication required
+                </p>
+              </div>
+            </div>
 
           {!pinConfigured && (
             <div className="mt-5 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
@@ -153,6 +216,7 @@ export default function PinGate({ pinConfigured }: PinGateProps) {
               )}
             </button>
           </form>
+        </div>
         </div>
       </div>
 

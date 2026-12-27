@@ -1,15 +1,18 @@
 import {
+  DailySendStats,
   SavedTailoredResumeMeta,
   StoredBaseResumeMeta,
   UserResumeProfile,
+  WorkspaceBackupPayload,
 } from "@/lib/types";
 
 const DB_NAME = "hr_outreach_resume_store_v2";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const PROFILE_STORE = "profiles";
 const BASE_STORE = "base_resumes";
 const TAILORED_STORE = "tailored_resumes";
 const WALLET_STORE = "wallets";
+const DAILY_STATS_STORE = "daily_stats";
 
 // In-memory fallback map when IndexedDB is unavailable (namespaced by userKey)
 const memoryBytesMap = new Map<string, Uint8Array>();
@@ -28,6 +31,8 @@ export function getUserStorageKey(
     | "contacts"
     | "summary"
     | "credits"
+    | "creditsUsed"
+    | "dailyStats"
 ): string {
   return `${userKey}:${suffix}`;
 }
@@ -36,6 +41,14 @@ interface StoredWalletRecord {
   key: string; // `${userKey}:credits`
   userKey: string;
   credits: number;
+  creditsUsed?: number;
+  updatedAt: string;
+}
+
+interface StoredDailyStatsRecord {
+  key: string; // `${userKey}:dailyStats`
+  userKey: string;
+  stats: DailySendStats;
   updatedAt: string;
 }
 
@@ -79,6 +92,9 @@ function openDb(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(WALLET_STORE)) {
           db.createObjectStore(WALLET_STORE, { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains(DAILY_STATS_STORE)) {
+          db.createObjectStore(DAILY_STATS_STORE, { keyPath: "key" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -375,13 +391,18 @@ export async function deleteTailoredResume(
 
 export async function saveUserCredits(
   userKey: string,
-  credits: number
+  credits: number,
+  creditsUsed?: number
 ): Promise<void> {
   const safeCredits = Math.max(0, Math.floor(credits));
   const storageKey = getUserStorageKey(userKey, "credits");
+  const usedKey = getUserStorageKey(userKey, "creditsUsed");
 
   try {
     localStorage.setItem(storageKey, String(safeCredits));
+    if (creditsUsed !== undefined) {
+      localStorage.setItem(usedKey, String(Math.max(0, Math.floor(creditsUsed))));
+    }
   } catch {
     // ignore storage quota errors
   }
@@ -391,20 +412,33 @@ export async function saveUserCredits(
 
   await new Promise<void>((resolve) => {
     const tx = db.transaction(WALLET_STORE, "readwrite");
-    const record: StoredWalletRecord = {
-      key: storageKey,
-      userKey,
-      credits: safeCredits,
-      updatedAt: new Date().toISOString(),
+    const store = tx.objectStore(WALLET_STORE);
+    const getReq = store.get(storageKey);
+    getReq.onsuccess = () => {
+      const prev = getReq.result as StoredWalletRecord | undefined;
+      const record: StoredWalletRecord = {
+        key: storageKey,
+        userKey,
+        credits: safeCredits,
+        creditsUsed:
+          creditsUsed !== undefined
+            ? Math.max(0, Math.floor(creditsUsed))
+            : prev?.creditsUsed ?? 0,
+        updatedAt: new Date().toISOString(),
+      };
+      store.put(record);
     };
-    tx.objectStore(WALLET_STORE).put(record);
     tx.oncomplete = () => resolve();
     tx.onerror = () => resolve();
   });
 }
 
-export async function loadUserCredits(userKey: string): Promise<number> {
+export async function loadUserWallet(userKey: string): Promise<{
+  credits: number;
+  creditsUsed: number;
+}> {
   const storageKey = getUserStorageKey(userKey, "credits");
+  const usedKey = getUserStorageKey(userKey, "creditsUsed");
   const db = await openDb();
 
   if (db) {
@@ -418,18 +452,164 @@ export async function loadUserCredits(userKey: string): Promise<number> {
       }
     );
     if (record && Number.isFinite(record.credits)) {
-      return Math.max(0, Math.floor(record.credits));
+      return {
+        credits: Math.max(0, Math.floor(record.credits)),
+        creditsUsed: Math.max(0, Math.floor(record.creditsUsed ?? 0)),
+      };
+    }
+  }
+
+  let credits = 0;
+  let creditsUsed = 0;
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw !== null && Number.isFinite(Number(raw))) {
+      credits = Math.max(0, Math.floor(Number(raw)));
+    }
+    const rawUsed = localStorage.getItem(usedKey);
+    if (rawUsed !== null && Number.isFinite(Number(rawUsed))) {
+      creditsUsed = Math.max(0, Math.floor(Number(rawUsed)));
+    }
+  } catch {
+    // ignore
+  }
+  return { credits, creditsUsed };
+}
+
+export async function loadUserCredits(userKey: string): Promise<number> {
+  const wallet = await loadUserWallet(userKey);
+  return wallet.credits;
+}
+
+export function getTodayDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function createDefaultDailyStats(): DailySendStats {
+  return {
+    date: getTodayDateKey(),
+    sentCount: 0,
+    dailyLimit: 25,
+    history: {},
+  };
+}
+
+function normalizeDailyStats(stats: DailySendStats): DailySendStats {
+  const today = getTodayDateKey();
+  const history = { ...(stats.history ?? {}) };
+  const dailyLimit = Math.min(
+    50,
+    Math.max(5, Math.floor(stats.dailyLimit || 25))
+  );
+
+  if (stats.date !== today) {
+    return {
+      date: today,
+      sentCount: history[today] ?? 0,
+      dailyLimit,
+      history,
+    };
+  }
+
+  return {
+    date: today,
+    sentCount: Math.max(0, Math.floor(stats.sentCount || 0)),
+    dailyLimit,
+    history,
+  };
+}
+
+export async function saveDailySendStats(
+  userKey: string,
+  stats: DailySendStats
+): Promise<DailySendStats> {
+  const normalized = normalizeDailyStats(stats);
+  const storageKey = getUserStorageKey(userKey, "dailyStats");
+
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(normalized));
+  } catch {
+    // ignore
+  }
+
+  const db = await openDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(DAILY_STATS_STORE, "readwrite");
+      const record: StoredDailyStatsRecord = {
+        key: storageKey,
+        userKey,
+        stats: normalized,
+        updatedAt: new Date().toISOString(),
+      };
+      tx.objectStore(DAILY_STATS_STORE).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  }
+
+  return normalized;
+}
+
+export async function loadDailySendStats(
+  userKey: string
+): Promise<DailySendStats> {
+  const storageKey = getUserStorageKey(userKey, "dailyStats");
+  const db = await openDb();
+
+  if (db) {
+    const record = await new Promise<StoredDailyStatsRecord | undefined>(
+      (resolve) => {
+        const tx = db.transaction(DAILY_STATS_STORE, "readonly");
+        const req = tx.objectStore(DAILY_STATS_STORE).get(storageKey);
+        req.onsuccess = () =>
+          resolve(req.result as StoredDailyStatsRecord | undefined);
+        req.onerror = () => resolve(undefined);
+      }
+    );
+    if (record?.stats) {
+      return normalizeDailyStats(record.stats);
     }
   }
 
   try {
     const raw = localStorage.getItem(storageKey);
-    if (raw !== null) {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed)) return Math.max(0, Math.floor(parsed));
+    if (raw) {
+      return normalizeDailyStats(JSON.parse(raw) as DailySendStats);
     }
   } catch {
     // ignore
   }
-  return 0;
+  return createDefaultDailyStats();
+}
+
+export function parseWorkspaceBackupJson(
+  rawJson: string
+): WorkspaceBackupPayload {
+  const parsed = JSON.parse(rawJson) as Partial<WorkspaceBackupPayload>;
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.contacts)) {
+    throw new Error(
+      "Invalid workspace backup file. Expected a valid .json backup exported from HR Outreach Workspace."
+    );
+  }
+  return {
+    version: 1,
+    exportedAt:
+      typeof parsed.exportedAt === "string"
+        ? parsed.exportedAt
+        : new Date().toISOString(),
+    userEmail: typeof parsed.userEmail === "string" ? parsed.userEmail : null,
+    contacts: parsed.contacts,
+    importedSummary: parsed.importedSummary ?? null,
+    userProfile: parsed.userProfile ?? null,
+    outreachNotes:
+      typeof parsed.outreachNotes === "string" ? parsed.outreachNotes : "",
+    dailyStats: parsed.dailyStats
+      ? normalizeDailyStats(parsed.dailyStats)
+      : createDefaultDailyStats(),
+  };
 }
